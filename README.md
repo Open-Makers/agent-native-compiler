@@ -1,154 +1,154 @@
 # Agent-Native Compiler
 
-Projekt badawczo-rozwojowy (R&D) eksplorujący architekturę tworzenia oprogramowania w erze AI przez **wycięcie warstw abstrakcji zaprojektowanych wyłącznie dla człowieka** (plików tekstowych z kodem, składni, formatowania, parserów) przy zachowaniu pełnego bezpieczeństwa pamięci, deterministycznej generacji kodu maszynowego oraz realnej kontroli człowieka nad działaniem systemu.
+An R&D project exploring software architecture for the AI era by **eliminating abstraction layers designed purely for humans** (text source files, syntax, formatting, parsers) while preserving strict memory safety, deterministic machine-code generation, and verifiable human control.
 
 ---
 
-## 1. Problem i główna teza
+## 1. Problem & Core Thesis
 
-Tradycyjny łańcuch wytwarzania oprogramowania (`pliki .txt/.rs/.ts` → `lexer/parser` → `AST` → `IR` → `kod maszynowy`) istnieje dlatego, że człowiek myśli i edytuje kod linijka po linijce. Dla agenta AI warstwa tekstowa jest sztucznym wąskim gardłem: marnuje tokeny na składnię, nawiasy, importy i formatowanie.
+The traditional software toolchain (`source files (.rs/.ts/.go)` → `lexer/parser` → `AST` → `IR` → `machine code`) exists because humans read and edit text line by line. For an AI agent, text source files are an artificial bottleneck that burns tokens on syntax, punctuation, imports, and formatting.
 
-Z drugiej strony bezpośrednie generowanie surowych binarek przez model AI i trzymanie obok opisów w `.md` prowadzi do:
-- **rozjazdu źródła prawdy (drift)** — dokumentacja `.md` przestaje odpowiadać temu, co faktycznie wykonuje binarka,
-- **braku przenośności i deterministycznej optymalizacji** — alokacja rejestrów, instrukcje SIMD i dobór instrukcji pod konkretny CPU (`x86_64`, `ARM64`) to zadania dla algorytmów grafowych, nie probabilistycznego modelu,
-- **utraty audytowalności** — człowiek nie ma jak zweryfikować zmiany w surowym ciągu bajtów.
+At the same time, having an AI emit raw binaries paired with `.md` descriptions fails in practice due to:
+- **Source-of-truth drift** — prose `.md` files inevitably diverge from what the binary actually executes.
+- **Loss of portability and deterministic optimization** — register allocation, instruction selection, and SIMD vectorization across `x86_64` / `ARM64` are graph-coloring problems best solved by deterministic compiler backends, not probabilistic models.
+- **Zero auditability** — humans cannot meaningfully review or diff raw byte streams.
 
-**Teza projektu:** Źródłem prawdy nie powinien być ani plik tekstowy z kodem, ani surowy plik wykonywalny, lecz **silnie typowany graf IR (Intermediate Representation)** mutowany bezpośrednio przez agenta AI przez strukturalne API, weryfikowany twardymi bramkami pamięci w stylu Rusta i kompilowany w locie (JIT/AOT) przez deterministyczny backend.
+**Core Thesis:** The source of truth should be neither human-oriented text files nor opaque binaries, but a **strongly typed Intermediate Representation (IR) graph** mutated directly by AI agents over a structured API, gated by Rust-style ownership/borrow verification, and compiled on the fly (JIT/AOT) by a deterministic backend.
 
 ---
 
-## 2. Co wycinamy, a co zostaje
+## 2. What Gets Cut vs. What Stays
 
-| Warstwa | W klasycznym podejściu | W Agent-Native Compiler |
+| Layer | Traditional Toolchain | Agent-Native Compiler |
 |---|---|---|
-| **Kod źródłowy w plikach tekstowych** | Główny artefakt (`.rs`, `.go`, `.ts`) | **Wycięte** — brak składni, formatowania, linterów stylu i systemu importów plikowych |
-| **Frontend kompilatora (lexer, parser, AST)** | Parsuje tekst przy każdym buildzie | **Wycięte** — agent operuje od razu na typowanych węzłach grafu przez API |
-| **Źródło prawdy (Source of Truth)** | Drzewo plików w repozytorium | **Typowany graf IR** (wersjonowany strukturalnie jako graf węzłów i krawędzi) |
-| **Bezpieczeństwo pamięci i typów** | Sprawdzane przy kompilacji pliku | **Bramka MIR / Polonius** działająca w mikrosekundach na każdej mutacji grafu |
-| **Backend i kod maszynowy** | Kompilator (LLVM / Cranelift) | **Zostaje (Cranelift dla JIT, LLVM dla AOT)** — deterministyczna optymalizacja i generacja kodu maszynowego |
-| **Dokumentacja / podgląd kodu** | Ręcznie pisane komentarze i `.md` | **Deterministyczna projekcja (Read-Only)** generowana na żądanie wprost z grafu IR |
+| **Text source files** | Primary artifact (`.rs`, `.go`, `.ts`) | **Eliminated** — no syntax, formatting, style linters, or file-based imports |
+| **Compiler frontend (lexer, parser, AST)** | Re-parses text on every build | **Eliminated** — the agent mutates typed IR graph nodes directly via API |
+| **Source of Truth** | File tree in Git | **Typed IR Graph** (structurally versioned nodes and edges) |
+| **Memory & type safety** | Checked during file compilation | **MIR / Polonius-style verifier** running in microseconds per graph mutation |
+| **Backend & machine code** | Compiler backend (LLVM / Cranelift) | **Kept (Cranelift for JIT, LLVM for AOT)** — deterministic optimization and native codegen |
+| **Documentation / code inspection** | Handwritten comments & `.md` files | **Deterministic Read-Only Projection** rendered on demand directly from the IR graph |
 
 ---
 
-## 3. Architektura systemu
+## 3. System Architecture
 
 ```text
-                       WARSTWA CZŁOWIEKA (Intencja i Kontrola)
+                        HUMAN LAYER (Intent & Control)
   ┌─────────────────────────┐   ┌──────────────────────────┐   ┌─────────────────────────┐
-  │ 1. Intencja + Kontrakty │   │ 2. Manifest Uprawnień    │   │ 3. Review: Projekcja    │
-  │    (co ma robić + testy)│   │    (sieć, pliki, limity) │   │    z IR + BehavioralDiff│
+  │ 1. Intent & Contracts   │   │ 2. Capability Manifest   │   │ 3. Review: Read-Only    │
+  │    (invariants + tests) │   │    (net, FS, RAM/CPU)    │   │    Projection + Diff    │
   └────────────┬────────────┘   └────────────┬─────────────┘   └────────────▲────────────┘
                │                             │                              │
-               ▼                             │                     (deterministyczny
-      ┌─────────────────┐                    │                      render na żądanie)
-      │    AGENT AI     │◄──────────────┐    │                              │
+               ▼                             │                     (deterministic render
+      ┌─────────────────┐                    │                      directly from IR)
+      │    AI AGENT     │◄──────────────┐    │                              │
       └────────┬────────┘               │    │                              │
-               │ (mutacje API,          │    │                              │
-               │  zero plików .txt,     │    │                              │
-               │  zero składni)         │    │                              │
+               │ (API mutations,        │    │                              │
+               │  zero source files,    │    │                              │
+               │  zero text syntax)     │    │                              │
                ▼                        │    │                              │
   ┌─────────────────────────────────┐   │    │                              │
-  │    SILNIE TYPOWANY GRAF IR      │───┼────┼──────────────────────────────┘
-  │  (Źródło prawdy: bloki CFG,     │   │    │
-  │   węzły SSA, typy, ownership)   │   │    │
+  │     STRONGLY TYPED IR GRAPH     │───┼────┼──────────────────────────────┘
+  │   (Source of Truth: CFG blocks, │   │    │
+  │    SSA nodes, types, ownership) │   │    │
   └────────────────┬────────────────┘   │    │
                    │                    │    │
                    ▼                    │    │
   ┌─────────────────────────────────┐   │    │
-  │ BRAMKA BEZPIECZEŃSTWA (styl MIR)│───┘    │
-  │ • Ownership & Move Semantics    │ błędy  │
-  │ • Borrow Checker (Polonius)     │ w µs   │
-  │ • Lifetimes na krawędziach CFG  │        │
-  │ • Zakaz unsafe / raw pointers   │        │
+  │   SAFETY VERIFIER (MIR-style)   │───┘    │
+  │ • Ownership & Move Semantics    │ errors │
+  │ • Borrow Checker (Polonius)     │ in µs  │
+  │ • Lifetimes over CFG edges      │        │
+  │ • Zero unsafe / raw pointers    │        │
   └────────────────┬────────────────┘        │
-                   │ (tylko poprawny graf)   │
+                   │ (verified graph only)   │
                    ▼                         │
   ┌─────────────────────────────────┐        │
   │  BACKEND (Cranelift JIT / LLVM) │        │
-  │  (optymalizacja, SIMD, rejestry)│        │
+  │  (optimization, SIMD, regalloc) │        │
   └────────────────┬────────────────┘        │
-                   │ (kod maszynowy w RAM)   │
+                   │ (in-memory machine code)│
                    ▼                         ▼
   ┌────────────────────────────────────────────────────────┐
-  │         SANDBOX WYKONAWCZY (Capability Runtime)        │
-  │  Weryfikuje manifest uprawnień + odpala Fuzzer / Testy │
+  │           EXECUTION SANDBOX (Capability Host)          │
+  │   Enforces capability manifest + runs Fuzzer / Tests   │
   └────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 4. Reprezentacja IR i bramki bezpieczeństwa pamięci z Rusta
+## 4. IR Design & Rust-Style Memory Safety Gates
 
-Zwykły, niskopoziomowy IR (np. czysty LLVM IR) operuje na surowych wskaźnikach i nie zna pojęcia właściciela pamięci — w klasycznym kompilatorze Rusta (`rustc`) reguły pamięci są weryfikowane wyżej, na warstwie **MIR (Mid-level IR)**, a dopiero potem wymazywane przy zejściu do LLVM.
+Low-level IRs such as plain LLVM IR erase ownership and operate on raw pointers — in `rustc`, memory and borrow rules are enforced higher up on **MIR (Mid-level IR)** before lowering to LLVM.
 
-Dlatego graf budowany przez agenta w tym projekcie odpowiada poziomowi **typowanego MIR + Polonius**:
+Accordingly, the IR graph mutated by the agent operates at a **typed MIR + Polonius** level:
 
-### Struktura grafu IR (Control-Flow Graph + SSA)
-Program jest grafem bloków podstawowych (Basic Blocks) połączonych krawędziami przepływu sterowania, wewnątrz których wartości są przypisywane dokładnie raz (SSA — *Static Single Assignment*):
+### IR Graph Structure (Control-Flow Graph + SSA)
+Programs are represented as graphs of Basic Blocks connected by control-flow edges, with values assigned once in SSA (*Static Single Assignment*) form:
 
 ```text
-         [ Wejście: user_id: u64, kwota: Decimal ]
-                             │
-                             ▼
-                ┌─────────────────────────┐
-                │  BLOCK 0 (entry)        │
-                │  %1 = db_get(user_id)   │  (pożyczka tylko do odczytu: &User)
-                │  %2 = gt(%1.saldo,kwota)│
-                │  br %2, BLOCK_1, BLOCK_2│
-                └─────┬─────────────┬─────┘
-             prawda   │             │   fałsz
-          ┌───────────┘             └───────────┐
-          ▼                                     ▼
-┌──────────────────────┐              ┌──────────────────────┐
-│  BLOCK 1 (then)      │              │  BLOCK 2 (else)      │
-│  %3 = sub(%1.saldo,  │              │  %4 = err(BrakSrodkow│
-│           kwota)     │              │  jmp BLOCK_3         │
-│  %5 = ok(%3)         │              └──────────┬───────────┘
-│  jmp BLOCK_3         │                         │
-└─────────┬────────────┘                         │
-          └──────────────┐         ┌─────────────┘
+        [ Input: user_id: u64, amount: Decimal ]
+                           │
+                           ▼
+              ┌───────────────────────────┐
+              │  BLOCK 0 (entry)          │
+              │  %1 = db_get(user_id)     │  (shared read-only borrow: &User)
+              │  %2 = gt(%1.bal, amount)  │
+              │  br %2, BLOCK_1, BLOCK_2  │
+              └─────┬───────────────┬─────┘
+               true │               │ false
+          ┌─────────┘               └─────────┐
+          ▼                                   ▼
+┌────────────────────────┐          ┌────────────────────────┐
+│  BLOCK 1 (then)        │          │  BLOCK 2 (else)        │
+│  %3 = sub(%1.bal,      │          │  %4 = err(Insufficient)│
+│           amount)      │          │  jmp BLOCK_3           │
+│  %5 = ok(%3)           │          └───────────┬────────────┘
+│  jmp BLOCK_3           │                      │
+└─────────┬──────────────┘                      │
+          └──────────────┐         ┌────────────┘
                          ▼         ▼
-                ┌─────────────────────────┐
-                │  BLOCK 3 (exit)         │
-                │  %wynik = phi(%5, %4)   │
-                │  drop(%1)               │  (deterministyczne zwolnienie zasobu)
-                │  ret %wynik             │
-                └─────────────────────────┘
+              ┌───────────────────────────┐
+              │  BLOCK 3 (exit)           │
+              │  %res = phi(%5, %4)       │
+              │  drop(%1)                 │  (deterministic resource release)
+              │  ret %res                 │
+              └───────────────────────────┘
 ```
 
-### Pięć twardych bramek weryfikatora (przed kompilacją do kodu maszynowego)
-1. **Ownership & Move Semantics** — każdy zasób w grafie ma w danym punkcie dokładnie jednego właściciela. Próba użycia węzła po przekazaniu własności (`move`) jest odrzucana przez weryfikator.
-2. **Borrow Checker (`&T` vs `&mut T`)** — dopuszczalny jest albo wielokrotny odczyt współdzielony, albo pojedyncza mutowalna pożyczka. Eliminuje to data race'y i nielegalne mutacje współdzielonego stanu.
-3. **Lifetimes jako zasięgi na grafie (styl Polonius)** — czas życia pożyczki wynika bezpośrednio z osiągalności na krawędziach CFG; żadna referencja nie może przeżyć swojego właściciela na żadnej ścieżce wykonania.
-4. **Deterministyczny `Drop` (brak Garbage Collectora)** — kompilator automatycznie wstrzykuje instrukcje zwalniania pamięci dokładnie na końcu zakresu życia wartości, dając wydajność C/Rusta bez pauz GC.
-5. **Całkowity zakaz `unsafe` w API agenta** — agent nie ma dostępu do surowych wskaźników ani ręcznego zarządzania pamięcią. Wszystkie operacje I/O odbywają się wyłącznie przez typowane uchwyty dostarczane przez hosta (runtime).
+### Five Hard Verifier Gates (Before Machine Code Lowering)
+1. **Ownership & Move Semantics** — every value node has a single owner at any point in the graph. Using a `ValueId` after a `Move` edge is rejected structurally.
+2. **Borrow Checker (`&T` vs. `&mut T`)** — enforces either multiple shared read-only borrows or a single exclusive mutable borrow, preventing data races and aliasing bugs by construction.
+3. **Graph-Based Lifetimes (Polonius Model)** — loan lifetimes are computed directly as reachability regions across CFG edges; no reference can outlive its owner along any execution path.
+4. **Deterministic `Drop` (Zero Garbage Collection)** — the compiler automatically inserts resource deallocation instructions at the end of each value's live range, delivering C/Rust-class latency without GC pauses.
+5. **No `unsafe` Escape Hatch** — the agent API exposes neither raw pointers nor ambient syscalls. All external I/O goes exclusively through typed capability handles provided by the host runtime.
 
-Dzięki temu pętla naprawcza agenta (*Verifier-in-the-loop*) działa w mikrosekundach na konkretnych ID węzłów i krawędzi, zamiast parsować komunikaty błędów z plików tekstowych.
-
----
-
-## 5. Jak człowiek zachowuje kontrolę i robi review?
-
-Skoro nie istnieją pliki źródłowe pisane pod człowieka, kontrola i code review przenoszą się na trzy deterministyczne filary, których AI nie może sfałszować:
-
-1. **Manifest uprawnień (Capability-Based Sandbox w stylu WASI)**
-   Człowiek zatwierdza prosty, deklaratywny manifest określający fizyczne granice modułu (np. dozwolone hosty sieciowe, brak dostępu do systemu plików, wybrane tabele DB w trybie read-only, limit RAM i czasu CPU). Nawet błędna lub złośliwa logika w grafie IR nie jest w stanie wykonać operacji spoza manifestu.
-
-2. **Kontrakty, Property-Based Fuzzing i Behavioral Diff**
-   - Człowiek definiuje niezmienniki biznesowe (np. *suma sald przed i po transakcji jest stała*, *funkcja nigdy nie panikuje*).
-   - Przy każdej zmianie grafu fuzzer automatycznie wykonuje tysiące losowych scenariuszy na skompilowanym w pamięci kodzie maszynowym.
-   - Zamiast czytać diff tekstowy na setkach linii kodu, człowiek przegląda **Behavioral Diff**: zmianę zachowania na przypadkach brzegowych, zmianę uprawnień oraz deltę czasu wykonania i alokacji pamięci.
-
-3. **Deterministyczna projekcja tylko do odczytu (Read-Only Projection)**
-   Nie utrzymujemy ręcznych ani generowanych przez LLM plików `.md` opisujących jak działa kod. Zamiast tego narzędzie inspekcji **deterministycznie renderuje z samego grafu IR** widok dla człowieka (pseudokod wysokiego poziomu, graf CFG, ścieżkę przepływu wrażliwych danych). Projekcja nie może kłamać, bo jest bezpośrednią funkcją aktualnego grafu wykonywanego przez backend.
+This gives the agent a microsecond *verifier-in-the-loop* returning exact `(BlockId, InstId)` diagnostics instead of text-based compiler errors.
 
 ---
 
-## 6. Plan pierwszego Proof of Concept (PoC)
+## 5. Human Control & Review Model
 
-Minimalny zakres pierwszego działającego prototypu (w Rust):
-- [ ] Minimalny model danych grafu IR w pamięci (funkcje, bloki CFG, instrukcje SSA, typy wartościowe i referencyjne).
-- [ ] Weryfikator reguł ownership / borrow na grafie CFG zwracający strukturalne błędy (ID bloku/instrukcji + przyczyna naruszenia).
-- [ ] Backend obniżający zweryfikowany graf IR do **Cranelift** (`cranelift-jit`) i wykonujący kod natywny bezpośrednio w pamięci.
-- [ ] Prosty host udostępniający wyłącznie jawnie przekazane capabilities (brak domyślnego dostępu do I/O).
-- [ ] Deterministyczny renderer grafu IR do czytelnego widoku tekstowego / grafowego (Read-Only Projection) oraz prosty runner testów własnościowych (Behavioral Check).
+Without human-authored source files, human oversight relies on three deterministic mechanisms that an AI cannot hallucinate or spoof:
+
+1. **Capability-Based Sandbox Manifest (WASI-Style)**
+   Humans approve a declarative manifest defining strict physical boundaries for each module (allowed network endpoints, filesystem isolation, read/write DB table scopes, RAM/CPU fuel limits). Even flawed logic inside the IR graph cannot exceed its granted capabilities.
+
+2. **Contracts, Property-Based Fuzzing & Behavioral Diffs**
+   - Humans specify business invariants (e.g., *sum of account balances before and after a transfer remains constant*, *function never panics*).
+   - On every graph mutation, a property fuzzer executes thousands of generated inputs against the in-memory JIT-compiled function.
+   - Instead of reviewing hundreds of lines of syntax diffs, humans review a **Behavioral Diff**: edge-case output deltas, capability changes, and execution time / memory allocation deltas.
+
+3. **Deterministic Read-Only Projection**
+   No manually maintained or LLM-summarized `.md` explanations of code behavior. Inspection tools **deterministically render human views directly from the live IR graph** (high-level pseudocode, CFG diagrams, taint/dataflow paths). Because the view is a pure function of the exact IR graph executed by the backend, documentation drift is impossible.
+
+---
+
+## 6. Minimal Proof of Concept (PoC) Plan
+
+Target architecture for `v0` in ~1,000 lines of Rust using off-the-shelf building blocks:
+- [ ] **Arena-based IR Graph (`slotmap` / `Vec`)** — `Module → Func → Block → Inst` addressed strictly by typed IDs (`BlockId`, `ValueId`) and mutated via a minimal JSON-RPC / MCP API.
+- [ ] **CFG Ownership & Borrow Verifier** — dataflow liveness + move/borrow checking over CFG edges (or `polonius-engine`) with automatic `Drop` insertion and structured `(BlockId, InstId)` error reporting.
+- [ ] **In-Memory Native Codegen (`cranelift-jit` + `cranelift-frontend`)** — 1:1 lowering from verified CFG/SSA blocks to `FunctionBuilder`, compiling to callable `extern "C" fn` pointers in milliseconds (deferring LLVM until AOT peak optimizations are needed).
+- [ ] **Symbol-Table Capability Host + Fuel Metering** — host capabilities bound explicitly via `JITBuilder` symbol registration plus loop back-edge fuel decrements to bound CPU execution.
+- [ ] **Deterministic Projection & Behavioral Diff (`Display`/DOT + `proptest`)** — pure IR-to-pseudocode/CFG renderer paired with `proptest` comparing old vs. new JIT function pointers across randomized inputs.
