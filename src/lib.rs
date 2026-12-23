@@ -2,6 +2,7 @@ pub mod api;
 pub mod diff;
 pub mod ir;
 pub mod jit;
+pub mod mcp;
 pub mod projection;
 pub mod verify;
 

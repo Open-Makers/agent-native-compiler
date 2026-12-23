@@ -1,13 +1,15 @@
 use crate::diff::{self, BehavioralDiffReport};
-use crate::ir::{BlockId, CapabilityManifest, IrFunc, Op, Terminator, Ty, ValueId};
+use crate::ir::{BlockId, CapSig, CapabilityManifest, IrFunc, Op, Terminator, Ty, ValueId};
 use crate::jit::{CompiledFunc, HostBindings};
 use crate::projection;
 use crate::verify;
 use crate::{ExecOutcome, RuntimeError, VerifyError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const MAX_DRAFT_BLOCKS: usize = 1_024;
 const MAX_DRAFT_VALUES: usize = 16_384;
+const MAX_DRAFT_INSTS_PER_BLOCK: usize = 4_096;
 const MAX_DIFF_RANDOM_CASES: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,7 @@ pub enum AgentRequest {
 pub enum AgentResponse {
     ManifestInfo {
         capabilities: Vec<String>,
+        signatures: BTreeMap<String, CapSig>,
         max_fuel: u64,
         max_live_buffers: usize,
     },
@@ -142,6 +145,7 @@ impl AgentSession {
         match req {
             AgentRequest::GetManifest => AgentResponse::ManifestInfo {
                 capabilities: self.manifest.capabilities.keys().cloned().collect(),
+                signatures: self.manifest.capabilities.clone(),
                 max_fuel: self.manifest.max_fuel,
                 max_live_buffers: self.manifest.max_live_buffers,
             },
@@ -217,6 +221,13 @@ impl AgentSession {
                         ),
                     };
                 }
+                if draft.blocks[block_idx].insts.len() >= MAX_DRAFT_INSTS_PER_BLOCK {
+                    return AgentResponse::ProtocolError {
+                        message: format!(
+                            "draft block instruction limit ({MAX_DRAFT_INSTS_PER_BLOCK}) exceeded"
+                        ),
+                    };
+                }
                 let inst_index = draft.blocks[block_idx].insts.len() as u32;
                 let result = draft.append_inst(block, result_ty, op);
                 AgentResponse::InstAppended { result, inst_index }
@@ -243,10 +254,16 @@ impl AgentSession {
                 AgentResponse::TerminatorSet { block }
             }
             AgentRequest::LoadIr { func } => {
-                if func.blocks.len() > MAX_DRAFT_BLOCKS || func.values.len() > MAX_DRAFT_VALUES {
+                if func.blocks.len() > MAX_DRAFT_BLOCKS
+                    || func.values.len() > MAX_DRAFT_VALUES
+                    || func
+                        .blocks
+                        .iter()
+                        .any(|b| b.insts.len() > MAX_DRAFT_INSTS_PER_BLOCK)
+                {
                     return AgentResponse::ProtocolError {
                         message: format!(
-                            "IR size ({} blocks, {} values) exceeds draft limits ({MAX_DRAFT_BLOCKS} blocks, {MAX_DRAFT_VALUES} values)",
+                            "IR size ({} blocks, {} values) exceeds draft limits ({MAX_DRAFT_BLOCKS} blocks, {MAX_DRAFT_VALUES} values, {MAX_DRAFT_INSTS_PER_BLOCK} insts/block)",
                             func.blocks.len(),
                             func.values.len()
                         ),

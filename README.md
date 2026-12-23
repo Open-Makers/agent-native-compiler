@@ -152,6 +152,7 @@ Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
 - [x] **In-Memory Native Codegen (`cranelift-jit` + `cranelift-frontend`, `src/jit.rs`)** — RPO CFG lowering to native machine code (`aarch64` / `x86_64`) behind a crate-sealed `VerifiedFunc` token, `#[repr(C)]` runtime context with `catch_unwind` FFI guards, and `JITModule::free_memory()` teardown on `Drop`.
 - [x] **Symbol-Table Capability Host + Fuel Metering (`src/jit.rs`)** — explicit host capability dispatch with runtime read/write handle enforcement (`CapCallContext` enforces read-only `&Buf` vs. mutable `&mut Buf`) plus per-block fuel metering and live-buffer caps.
 - [x] **Deterministic Projection & Behavioral Diff (`src/projection.rs`, `src/diff.rs`, `tests/poc_e2e.rs`)** — anti-spoofing IR-to-pseudocode and Graphviz DOT renderers paired with boundary + randomized behavioral diffing and `proptest` soundness suites.
+- [x] **Native Model Context Protocol (`--mcp`) Server (`src/mcp.rs`, `tests/mcp_e2e.rs`)** — zero-dependency MCP JSON-RPC 2.0 `stdio` server (`2025-06-18` / `2024-11-05`) exposing IR graph construction, ownership/borrow verification, Cranelift JIT execution, deterministic projection, and behavioral diffing directly to LLM tool-calling clients while keeping `CapabilityManifest` strictly host-controlled.
 
 ---
 
@@ -165,9 +166,11 @@ src/
 ├── projection.rs  # Deterministic read-only pseudocode & Graphviz DOT projection
 ├── diff.rs        # Boundary + PRNG behavioral diffing across compiled revisions
 ├── api.rs         # Stateful JSON Agent API (draft mutation, verification gate, execution)
-└── main.rs        # 5-stage end-to-end showcase CLI + interactive --json-rpc stdio server
+├── mcp.rs         # Native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
+└── main.rs        # 5-stage showcase CLI + --mcp and --json-rpc stdio servers
 tests/
-└── poc_e2e.rs     # Property-based fuzzing (proptest), differential oracle, and E2E tests
+├── poc_e2e.rs     # Property-based fuzzing (proptest), differential oracle, and E2E tests
+└── mcp_e2e.rs     # MCP protocol negotiation, schema invariants, security, and stdio E2E tests
 ```
 
 ### Run the 5-Stage End-to-End Walkthrough
@@ -181,6 +184,48 @@ Print the verified v2 Control-Flow Graph in Graphviz DOT format:
 ```bash
 cargo run -- --dot
 ```
+
+### Connect an LLM via Model Context Protocol (`--mcp`)
+
+Build the release binary once:
+
+```bash
+cargo build --release
+```
+
+Register `agent-native-compiler --mcp` in your MCP client configuration (e.g., `.mcp.json` for GitHub Copilot CLI, Claude Code, Cursor, or Orca):
+
+```json
+{
+  "mcpServers": {
+    "agent-native-compiler": {
+      "command": "/absolute/path/to/agent-native-compiler/target/release/agent-native-compiler",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Or use a workspace-relative command when running inside the repository:
+
+```json
+{
+  "mcpServers": {
+    "agent-native-compiler": {
+      "command": "cargo",
+      "args": ["run", "--quiet", "--release", "--", "--mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools (`set_manifest` is intentionally withheld so the LLM cannot escalate its own host capabilities):
+- `get_manifest` — inspect host-granted capability names and parameter/return signatures (`CapSig`).
+- `begin_function`, `add_block`, `append_inst`, `set_terminator`, `load_ir` — construct or replace the draft SSA/CFG IR graph directly without source text.
+- `commit` — run the MIR/Polonius-style ownership & borrow verifier, elaborate deterministic `Drop`s, and JIT-compile to native machine code via Cranelift (returns structured `(BlockId, inst)` errors on violation for in-band LLM self-repair).
+- `execute` — invoke a compiled revision in RAM with fuel metering and capability-sandboxed memory access.
+- `project` — render deterministic anti-spoofing `pseudocode` or Graphviz `dot` from any compiled revision.
+- `behavioral_diff` — compare two compiled revisions across boundary inputs + deterministic PRNG fuzzing.
 
 ### Interactive JSON Agent API (`stdin` / `stdout`)
 

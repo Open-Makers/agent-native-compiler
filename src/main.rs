@@ -4,10 +4,11 @@ use agent_native_compiler::ir::{
     BlockId, CapSig, CapabilityManifest, IrFunc, Op, Terminator, Ty, ValueId,
 };
 use agent_native_compiler::jit::{CapArg, CompiledFunc, HostBindings};
+use agent_native_compiler::mcp::{self, BoundedLine, MAX_MCP_MESSAGE_BYTES, read_bounded_line};
 use agent_native_compiler::{RuntimeError, VerifyError};
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::process;
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut show_dot = false;
     let mut json_rpc = false;
+    let mut mcp_mode = false;
 
     for arg in &args {
         match arg.as_str() {
@@ -24,6 +26,7 @@ fn main() {
             }
             "--dot" => show_dot = true,
             "--json-rpc" => json_rpc = true,
+            "--mcp" => mcp_mode = true,
             other => {
                 eprintln!("Unknown argument: {other}\n");
                 print_usage();
@@ -32,7 +35,20 @@ fn main() {
         }
     }
 
-    if json_rpc {
+    if (mcp_mode && json_rpc) || (mcp_mode && show_dot) || (json_rpc && show_dot) {
+        eprintln!(
+            "Conflicting mode flags: choose at most one of `--mcp`, `--json-rpc`, or `--dot`.\n"
+        );
+        print_usage();
+        process::exit(2);
+    }
+
+    if mcp_mode {
+        if let Err(err) = run_mcp() {
+            eprintln!("MCP stdio I/O error: {err}");
+            process::exit(1);
+        }
+    } else if json_rpc {
         if let Err(err) = run_json_rpc() {
             eprintln!("JSON-RPC I/O error: {err}");
             process::exit(1);
@@ -52,6 +68,7 @@ USAGE:
   agent-native-compiler              Run the 5-stage end-to-end PoC demonstration
   agent-native-compiler --dot        Run the demonstration and print the full Graphviz DOT CFG of verified v2
   agent-native-compiler --json-rpc   Start an interactive newline-delimited JSON Agent API server on stdin/stdout
+  agent-native-compiler --mcp        Start a Model Context Protocol (MCP) JSON-RPC 2.0 server on stdin/stdout
   agent-native-compiler --help | -h  Print this usage message"
     );
 }
@@ -168,6 +185,14 @@ fn build_showcase_manifest() -> CapabilityManifest {
     }
 }
 
+fn run_mcp() -> io::Result<()> {
+    let manifest = build_json_rpc_manifest();
+    let audit_log = Arc::new(Mutex::new(Vec::new()));
+    let host = build_host_bindings(audit_log);
+    let mut session = AgentSession::new(manifest);
+    mcp::run_stdio(&mut session, &host)
+}
+
 fn run_json_rpc() -> io::Result<()> {
     let manifest = build_json_rpc_manifest();
     let audit_log = Arc::new(Mutex::new(Vec::new()));
@@ -176,16 +201,40 @@ fn run_json_rpc() -> io::Result<()> {
 
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
-        if line.trim().is_empty() {
-            continue;
+    loop {
+        match read_bounded_line(&mut reader, MAX_MCP_MESSAGE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::Oversized => {
+                let resp = serde_json::to_string(&AgentResponse::ProtocolError {
+                    message: format!(
+                        "JSON request exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
+                    ),
+                })
+                .expect("ProtocolError must serialize");
+                writeln!(out, "{resp}")?;
+                out.flush()?;
+            }
+            BoundedLine::Line(bytes) => {
+                let Ok(line) = std::str::from_utf8(&bytes) else {
+                    let resp = serde_json::to_string(&AgentResponse::ProtocolError {
+                        message: "invalid UTF-8 in JSON request".into(),
+                    })
+                    .expect("ProtocolError must serialize");
+                    writeln!(out, "{resp}")?;
+                    out.flush()?;
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let response = session.handle_json(line, &host);
+                writeln!(out, "{response}")?;
+                out.flush()?;
+            }
         }
-        let response = session.handle_json(&line, &host);
-        writeln!(out, "{response}")?;
-        out.flush()?;
     }
 
     Ok(())
@@ -654,6 +703,7 @@ fn run_showcase(show_dot: bool) {
             capabilities,
             max_fuel,
             max_live_buffers,
+            ..
         } => {
             println!(
                 "Host-approved manifest: capabilities={capabilities:?}, max_fuel={max_fuel}, max_live_buffers={max_live_buffers}"
