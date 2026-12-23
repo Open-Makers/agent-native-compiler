@@ -187,33 +187,34 @@ cargo run -- --dot
 
 ### Connect an LLM via Model Context Protocol (`--mcp`)
 
-Build the release binary once:
+Install the binary onto your `PATH` (from a local clone or directly from GitHub):
 
 ```bash
-cargo build --release
+cargo install --path .
+# or directly from GitHub:
+cargo install --git https://github.com/Open-Makers/agent-native-compiler
 ```
 
-Register `agent-native-compiler --mcp` in your MCP client configuration (e.g., `.mcp.json` for GitHub Copilot CLI, Claude Code, Cursor, or Orca):
+Register the MCP server in **GitHub Copilot CLI** with a single command (saved to `~/.copilot/mcp-config.json`):
+
+```bash
+copilot mcp add agent-native-compiler -- agent-native-compiler --mcp
+```
+
+Inside an already running Copilot CLI session, run `/mcp reload` (and optionally pass `--allow-all-mcp-server-instructions` when launching `copilot` so the server's IR workflow instructions are injected into the system prompt). For a one-off session without persisting configuration:
+
+```bash
+copilot --additional-mcp-config '{"mcpServers":{"agent-native-compiler":{"type":"local","command":"agent-native-compiler","args":["--mcp"]}}}'
+```
+
+For workspace-scoped configuration (`.mcp.json` in GitHub Copilot CLI, Claude Code, Cursor, or Orca):
 
 ```json
 {
   "mcpServers": {
     "agent-native-compiler": {
-      "command": "/absolute/path/to/agent-native-compiler/target/release/agent-native-compiler",
+      "command": "agent-native-compiler",
       "args": ["--mcp"]
-    }
-  }
-}
-```
-
-Or use a workspace-relative command when running inside the repository:
-
-```json
-{
-  "mcpServers": {
-    "agent-native-compiler": {
-      "command": "cargo",
-      "args": ["run", "--quiet", "--release", "--", "--mcp"]
     }
   }
 }
