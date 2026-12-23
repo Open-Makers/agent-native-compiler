@@ -144,11 +144,63 @@ Without human-authored source files, human oversight relies on three determinist
 
 ---
 
-## 6. Minimal Proof of Concept (PoC) Plan
+## 6. Minimal Proof of Concept (PoC) Status
 
-Target architecture for `v0` in ~1,000 lines of Rust using off-the-shelf building blocks:
-- [ ] **Arena-based IR Graph (`slotmap` / `Vec`)** — `Module → Func → Block → Inst` addressed strictly by typed IDs (`BlockId`, `ValueId`) and mutated via a minimal JSON-RPC / MCP API.
-- [ ] **CFG Ownership & Borrow Verifier** — dataflow liveness + move/borrow checking over CFG edges (or `polonius-engine`) with automatic `Drop` insertion and structured `(BlockId, InstId)` error reporting.
-- [ ] **In-Memory Native Codegen (`cranelift-jit` + `cranelift-frontend`)** — 1:1 lowering from verified CFG/SSA blocks to `FunctionBuilder`, compiling to callable `extern "C" fn` pointers in milliseconds (deferring LLVM until AOT peak optimizations are needed).
-- [ ] **Symbol-Table Capability Host + Fuel Metering** — host capabilities bound explicitly via `JITBuilder` symbol registration plus loop back-edge fuel decrements to bound CPU execution.
-- [ ] **Deterministic Projection & Behavioral Diff (`Display`/DOT + `proptest`)** — pure IR-to-pseudocode/CFG renderer paired with `proptest` comparing old vs. new JIT function pointers across randomized inputs.
+Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
+- [x] **Arena-based IR Graph (`Vec`-indexed `BlockId` / `ValueId`)** — `IrFunc → BasicBlock → Inst` mutated directly via a structured JSON Agent API (`src/ir.rs`, `src/api.rs`) with host-enforced privilege separation (`CapabilityManifest` owned strictly by the host/human layer).
+- [x] **CFG Ownership & Borrow Verifier (`src/verify.rs`)** — SSA dominance, CFG reachability, single-owner `OwnedBuf` move tracking, symmetric cross-branch transfers, block-local NLL `&Buf` / `&mut Buf` loan interval checking, capability signature checking, and deterministic LIFO `Op::Drop` elaboration with structured `(BlockId, inst)` diagnostics.
+- [x] **In-Memory Native Codegen (`cranelift-jit` + `cranelift-frontend`, `src/jit.rs`)** — RPO CFG lowering to native machine code (`aarch64` / `x86_64`) behind a crate-sealed `VerifiedFunc` token, `#[repr(C)]` runtime context with `catch_unwind` FFI guards, and `JITModule::free_memory()` teardown on `Drop`.
+- [x] **Symbol-Table Capability Host + Fuel Metering (`src/jit.rs`)** — explicit host capability dispatch with runtime read/write handle enforcement (`CapCallContext` enforces read-only `&Buf` vs. mutable `&mut Buf`) plus per-block fuel metering and live-buffer caps.
+- [x] **Deterministic Projection & Behavioral Diff (`src/projection.rs`, `src/diff.rs`, `tests/poc_e2e.rs`)** — anti-spoofing IR-to-pseudocode and Graphviz DOT renderers paired with boundary + randomized behavioral diffing and `proptest` soundness suites.
+
+---
+
+## 7. Repository Layout & Quickstart
+
+```text
+src/
+├── ir.rs          # Typed SSA/CFG IR nodes, capability manifest, and value/block arenas
+├── verify.rs      # Ownership, NLL borrow intervals, dominance, and auto-drop elaboration
+├── jit.rs         # Cranelift 0.139 native JIT backend, fuel metering, and capability sandbox
+├── projection.rs  # Deterministic read-only pseudocode & Graphviz DOT projection
+├── diff.rs        # Boundary + PRNG behavioral diffing across compiled revisions
+├── api.rs         # Stateful JSON Agent API (draft mutation, verification gate, execution)
+└── main.rs        # 5-stage end-to-end showcase CLI + interactive --json-rpc stdio server
+tests/
+└── poc_e2e.rs     # Property-based fuzzing (proptest), differential oracle, and E2E tests
+```
+
+### Run the 5-Stage End-to-End Walkthrough
+
+```bash
+cargo run
+```
+
+Print the verified v2 Control-Flow Graph in Graphviz DOT format:
+
+```bash
+cargo run -- --dot
+```
+
+### Interactive JSON Agent API (`stdin` / `stdout`)
+
+ Agents can construct, verify, JIT-compile, and execute IR functions directly over newline-delimited JSON without writing source text:
+
+```bash
+printf '%s\n' \
+  '{"action":"begin_function","name":"add1","params":["I64"],"ret_ty":"I64"}' \
+  '{"action":"append_inst","block":0,"result_ty":"I64","op":{"ConstI64":1}}' \
+  '{"action":"append_inst","block":0,"result_ty":"I64","op":{"Add":[0,1]}}' \
+  '{"action":"set_terminator","block":0,"terminator":{"Return":2}}' \
+  '{"action":"commit"}' \
+  '{"action":"execute","args":[41]}' \
+  | cargo run --quiet -- --json-rpc
+```
+
+### Run Tests & Lints
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
