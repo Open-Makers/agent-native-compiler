@@ -391,8 +391,8 @@ impl Drop for CompiledFunc {
     }
 }
 
-fn declare_import(
-    module: &mut JITModule,
+fn declare_import<M: Module>(
+    module: &mut M,
     name: &str,
     params: &[types::Type],
     returns: &[types::Type],
@@ -513,23 +513,385 @@ fn emit_trap_check(bx: &mut FunctionBuilder<'_>, ctx_ptr: Value, trap_exit_block
     bx.switch_to_block(cont_block);
 }
 
+pub(crate) fn lower_verified_into_module<M: Module>(
+    module: &mut M,
+    verified: &VerifiedFunc,
+) -> Result<(FuncId, Vec<(String, CapSig)>), RuntimeError> {
+    let ir = verified.ir();
+    let rpo = compute_rpo(ir)?;
+
+    let cap_table: Vec<(String, CapSig)> = verified
+        .manifest()
+        .capabilities
+        .iter()
+        .map(|(name, sig)| (name.clone(), sig.clone()))
+        .collect();
+    let cap_indices: HashMap<&str, usize> = cap_table
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, _))| (name.as_str(), idx))
+        .collect();
+
+    let target_config = module.target_config();
+    let ptr_ty = target_config.pointer_type();
+
+    let out_of_fuel_id = declare_import(module, "__anc_out_of_fuel", &[ptr_ty], &[])?;
+    let alloc_buf_id = declare_import(
+        module,
+        "__anc_alloc_buf",
+        &[ptr_ty, types::I64],
+        &[types::I64],
+    )?;
+    let buf_read_id = declare_import(
+        module,
+        "__anc_buf_read",
+        &[ptr_ty, types::I64],
+        &[types::I64],
+    )?;
+    let buf_write_id = declare_import(
+        module,
+        "__anc_buf_write",
+        &[ptr_ty, types::I64, types::I64],
+        &[],
+    )?;
+    let drop_buf_id = declare_import(module, "__anc_drop_buf", &[ptr_ty, types::I64], &[])?;
+    let call_cap_id = declare_import(
+        module,
+        "__anc_call_cap",
+        &[ptr_ty, types::I64, ptr_ty, types::I64],
+        &[types::I64],
+    )?;
+
+    let mut entry_sig = module.make_signature();
+    entry_sig.params.push(AbiParam::new(ptr_ty));
+    entry_sig.params.push(AbiParam::new(ptr_ty));
+    entry_sig.returns.push(AbiParam::new(types::I64));
+
+    let func_id = module
+        .declare_function("__anc_entry", Linkage::Export, &entry_sig)
+        .map_err(|e| {
+            RuntimeError::CompileError(format!("failed to declare entrypoint function: {e}"))
+        })?;
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = entry_sig;
+
+    let out_of_fuel_ref = module.declare_func_in_func(out_of_fuel_id, &mut ctx.func);
+    let alloc_buf_ref = module.declare_func_in_func(alloc_buf_id, &mut ctx.func);
+    let buf_read_ref = module.declare_func_in_func(buf_read_id, &mut ctx.func);
+    let buf_write_ref = module.declare_func_in_func(buf_write_id, &mut ctx.func);
+    let drop_buf_ref = module.declare_func_in_func(drop_buf_id, &mut ctx.func);
+    let call_cap_ref = module.declare_func_in_func(call_cap_id, &mut ctx.func);
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut bx = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+
+        let entry_trampoline = bx.create_block();
+        let mut cl_blocks: Vec<Option<Block>> = vec![None; ir.blocks.len()];
+        for &bid in &rpo {
+            let cl_bb = bx.create_block();
+            for _ in &ir.blocks[bid].params {
+                bx.append_block_param(cl_bb, types::I64);
+            }
+            cl_blocks[bid] = Some(cl_bb);
+        }
+        let out_of_fuel_block = bx.create_block();
+        let trap_exit_block = bx.create_block();
+
+        // Emit entry trampoline: unpack args from `*const i64` and jump into `bb0`.
+        bx.append_block_params_for_function_params(entry_trampoline);
+        bx.switch_to_block(entry_trampoline);
+        let ctx_ptr = bx.block_params(entry_trampoline)[0];
+        let args_ptr = bx.block_params(entry_trampoline)[1];
+
+        let entry_param_count = ir.blocks[0].params.len();
+        let mut entry_args = Vec::with_capacity(entry_param_count);
+        for k in 0..entry_param_count {
+            let offset = i32::try_from(k * 8).map_err(|_| {
+                RuntimeError::CompileError("entry parameter offset overflow".into())
+            })?;
+            let arg_val = bx
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), args_ptr, offset);
+            entry_args.push(BlockArg::Value(arg_val));
+        }
+        let entry_cl_block =
+            cl_blocks[0].ok_or_else(|| RuntimeError::CompileError("missing entry block".into()))?;
+        bx.ins().jump(entry_cl_block, &entry_args);
+
+        let mut val_map: Vec<Option<Value>> = vec![None; ir.values.len()];
+
+        // Lower blocks in RPO so every dominating definition is lowered before its uses.
+        for &bid in &rpo {
+            let bb = &ir.blocks[bid];
+            let cl_bb = cl_blocks[bid].ok_or_else(|| {
+                RuntimeError::CompileError(format!("missing Cranelift block for bb{bid}"))
+            })?;
+            bx.switch_to_block(cl_bb);
+
+            let cl_params: Vec<Value> = bx.block_params(cl_bb).to_vec();
+            for ((val_id, _ty), cl_val) in bb.params.iter().zip(cl_params) {
+                set_val(&mut val_map, *val_id, cl_val)?;
+            }
+
+            // Fuel check at basic block entry.
+            let fuel = bx
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), ctx_ptr, 0);
+            let exhausted = bx.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
+            let body_block = bx.create_block();
+            bx.ins()
+                .brif(exhausted, out_of_fuel_block, &[], body_block, &[]);
+            bx.switch_to_block(body_block);
+            let next_fuel = bx.ins().iadd_imm_s(fuel, -1);
+            bx.ins()
+                .store(MemFlagsData::trusted(), next_fuel, ctx_ptr, 0);
+
+            for inst in &bb.insts {
+                let produced: Option<Value> = match &inst.op {
+                    Op::ConstI64(c) => Some(bx.ins().iconst(types::I64, *c)),
+                    Op::ConstBool(b) => Some(bx.ins().iconst(types::I64, i64::from(*b))),
+                    Op::Add(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        Some(bx.ins().iadd(va, vb))
+                    }
+                    Op::Sub(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        Some(bx.ins().isub(va, vb))
+                    }
+                    Op::Mul(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        Some(bx.ins().imul(va, vb))
+                    }
+                    Op::Div(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        let zero = bx.ins().iconst(types::I64, 0);
+                        let one = bx.ins().iconst(types::I64, 1);
+                        let min_val = bx.ins().iconst(types::I64, i64::MIN);
+                        let neg_one = bx.ins().iconst(types::I64, -1);
+                        let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
+                        let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
+                        let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
+                        let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
+                        let use_one = bx.ins().bor(b_is_zero, is_overflow);
+                        let safe_div = bx.ins().select(use_one, one, vb);
+                        let quot = bx.ins().sdiv(va, safe_div);
+                        Some(bx.ins().select(b_is_zero, zero, quot))
+                    }
+                    Op::Rem(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        let zero = bx.ins().iconst(types::I64, 0);
+                        let one = bx.ins().iconst(types::I64, 1);
+                        let min_val = bx.ins().iconst(types::I64, i64::MIN);
+                        let neg_one = bx.ins().iconst(types::I64, -1);
+                        let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
+                        let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
+                        let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
+                        let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
+                        let use_one = bx.ins().bor(b_is_zero, is_overflow);
+                        let safe_div = bx.ins().select(use_one, one, vb);
+                        let rem = bx.ins().srem(va, safe_div);
+                        Some(bx.ins().select(b_is_zero, zero, rem))
+                    }
+                    Op::BitAnd(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        Some(bx.ins().band(va, vb))
+                    }
+                    Op::Select {
+                        cond,
+                        then_val,
+                        else_val,
+                    } => {
+                        let vcond = get_val(&val_map, *cond)?;
+                        let vthen = get_val(&val_map, *then_val)?;
+                        let velse = get_val(&val_map, *else_val)?;
+                        Some(bx.ins().select(vcond, vthen, velse))
+                    }
+                    Op::Eq(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        let cmp = bx.ins().icmp(IntCC::Equal, va, vb);
+                        Some(bx.ins().uextend(types::I64, cmp))
+                    }
+                    Op::Lt(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        let cmp = bx.ins().icmp(IntCC::SignedLessThan, va, vb);
+                        Some(bx.ins().uextend(types::I64, cmp))
+                    }
+                    Op::Gt(a, b) => {
+                        let va = get_val(&val_map, *a)?;
+                        let vb = get_val(&val_map, *b)?;
+                        let cmp = bx.ins().icmp(IntCC::SignedGreaterThan, va, vb);
+                        Some(bx.ins().uextend(types::I64, cmp))
+                    }
+                    Op::Move(a) | Op::BorrowShared(a) | Op::BorrowMut(a) => {
+                        Some(get_val(&val_map, *a)?)
+                    }
+                    Op::AllocBuf(a) => {
+                        let va = get_val(&val_map, *a)?;
+                        let call = bx.ins().call(alloc_buf_ref, &[ctx_ptr, va]);
+                        let handle = bx.inst_results(call)[0];
+                        emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
+                        Some(handle)
+                    }
+                    Op::BufRead(a) => {
+                        let va = get_val(&val_map, *a)?;
+                        let call = bx.ins().call(buf_read_ref, &[ctx_ptr, va]);
+                        let val = bx.inst_results(call)[0];
+                        emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
+                        Some(val)
+                    }
+                    Op::BufWrite { buf, val } => {
+                        let vbuf = get_val(&val_map, *buf)?;
+                        let vval = get_val(&val_map, *val)?;
+                        bx.ins().call(buf_write_ref, &[ctx_ptr, vbuf, vval]);
+                        emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
+                        None
+                    }
+                    Op::Drop(a) => {
+                        let va = get_val(&val_map, *a)?;
+                        bx.ins().call(drop_buf_ref, &[ctx_ptr, va]);
+                        emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
+                        None
+                    }
+                    Op::CallCap { cap, args } => {
+                        let Some(&cap_idx) = cap_indices.get(cap.as_str()) else {
+                            return Err(RuntimeError::UndeclaredCapabilityCall {
+                                cap: cap.clone(),
+                            });
+                        };
+                        let cap_idx_val = bx.ins().iconst(types::I64, cap_idx as i64);
+                        let (cap_args_ptr, argc_val) = if args.is_empty() {
+                            (bx.ins().iconst(ptr_ty, 0), bx.ins().iconst(types::I64, 0))
+                        } else {
+                            let byte_len = args
+                                .len()
+                                .checked_mul(8)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or_else(|| {
+                                    RuntimeError::CompileError(
+                                        "capability argument buffer size overflow".into(),
+                                    )
+                                })?;
+                            let slot = bx.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                byte_len,
+                                3,
+                            ));
+                            for (i, arg_id) in args.iter().enumerate() {
+                                let v = get_val(&val_map, *arg_id)?;
+                                let offset = i32::try_from(i * 8).map_err(|_| {
+                                    RuntimeError::CompileError(
+                                        "capability stack slot offset overflow".into(),
+                                    )
+                                })?;
+                                bx.ins().stack_store(ptr_ty, v, slot, offset);
+                            }
+                            (
+                                bx.ins().stack_addr(ptr_ty, slot, 0),
+                                bx.ins().iconst(types::I64, args.len() as i64),
+                            )
+                        };
+                        let call = bx.ins().call(
+                            call_cap_ref,
+                            &[ctx_ptr, cap_idx_val, cap_args_ptr, argc_val],
+                        );
+                        let ret = bx.inst_results(call)[0];
+                        emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
+                        Some(ret)
+                    }
+                };
+
+                if let (Some(res_id), Some(cl_val)) = (inst.result, produced) {
+                    set_val(&mut val_map, res_id, cl_val)?;
+                }
+            }
+
+            let term = bb.terminator.as_ref().ok_or_else(|| {
+                RuntimeError::CompileError(format!("block bb{bid} is missing a terminator"))
+            })?;
+            match term {
+                Terminator::Return(v) => {
+                    let rv = get_val(&val_map, *v)?;
+                    bx.ins().return_(&[rv]);
+                }
+                Terminator::Jump { target, args } => {
+                    let target_bb = cl_blocks[target.0 as usize].ok_or_else(|| {
+                        RuntimeError::CompileError(format!("missing target block bb{}", target.0))
+                    })?;
+                    let mut bargs = Vec::with_capacity(args.len());
+                    for a in args {
+                        bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
+                    }
+                    bx.ins().jump(target_bb, &bargs);
+                }
+                Terminator::Branch {
+                    cond,
+                    then_target,
+                    then_args,
+                    else_target,
+                    else_args,
+                } => {
+                    let cond_val = get_val(&val_map, *cond)?;
+                    let then_bb = cl_blocks[then_target.0 as usize].ok_or_else(|| {
+                        RuntimeError::CompileError(format!(
+                            "missing then target block bb{}",
+                            then_target.0
+                        ))
+                    })?;
+                    let else_bb = cl_blocks[else_target.0 as usize].ok_or_else(|| {
+                        RuntimeError::CompileError(format!(
+                            "missing else target block bb{}",
+                            else_target.0
+                        ))
+                    })?;
+                    let mut then_bargs = Vec::with_capacity(then_args.len());
+                    for a in then_args {
+                        then_bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
+                    }
+                    let mut else_bargs = Vec::with_capacity(else_args.len());
+                    for a in else_args {
+                        else_bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
+                    }
+                    bx.ins()
+                        .brif(cond_val, then_bb, &then_bargs, else_bb, &else_bargs);
+                }
+            }
+        }
+
+        // Emit out-of-fuel exit block.
+        bx.switch_to_block(out_of_fuel_block);
+        bx.ins().call(out_of_fuel_ref, &[ctx_ptr]);
+        let zero = bx.ins().iconst(types::I64, 0);
+        bx.ins().return_(&[zero]);
+
+        // Emit generic trap exit block.
+        bx.switch_to_block(trap_exit_block);
+        let zero = bx.ins().iconst(types::I64, 0);
+        bx.ins().return_(&[zero]);
+
+        bx.seal_all_blocks();
+        bx.finalize(target_config);
+    }
+
+    module.define_function(func_id, &mut ctx).map_err(|e| {
+        RuntimeError::CompileError(format!("failed to define compiled function: {e}"))
+    })?;
+    module.clear_context(&mut ctx);
+
+    Ok((func_id, cap_table))
+}
+
 impl CompiledFunc {
     pub fn compile(verified: &VerifiedFunc) -> Result<Self, RuntimeError> {
-        let ir = verified.ir();
-        let rpo = compute_rpo(ir)?;
-
-        let cap_table: Vec<(String, CapSig)> = verified
-            .manifest()
-            .capabilities
-            .iter()
-            .map(|(name, sig)| (name.clone(), sig.clone()))
-            .collect();
-        let cap_indices: HashMap<&str, usize> = cap_table
-            .iter()
-            .enumerate()
-            .map(|(idx, (name, _))| (name.as_str(), idx))
-            .collect();
-
         let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
             .map_err(|e| RuntimeError::CompileError(format!("failed to create JITBuilder: {e}")))?;
         builder.symbol("__anc_out_of_fuel", __anc_out_of_fuel as *const u8);
@@ -540,364 +902,8 @@ impl CompiledFunc {
         builder.symbol("__anc_call_cap", __anc_call_cap as *const u8);
 
         let mut module = JITModule::new(builder);
-        let target_config = module.target_config();
-        let ptr_ty = target_config.pointer_type();
+        let (func_id, cap_table) = lower_verified_into_module(&mut module, verified)?;
 
-        let out_of_fuel_id = declare_import(&mut module, "__anc_out_of_fuel", &[ptr_ty], &[])?;
-        let alloc_buf_id = declare_import(
-            &mut module,
-            "__anc_alloc_buf",
-            &[ptr_ty, types::I64],
-            &[types::I64],
-        )?;
-        let buf_read_id = declare_import(
-            &mut module,
-            "__anc_buf_read",
-            &[ptr_ty, types::I64],
-            &[types::I64],
-        )?;
-        let buf_write_id = declare_import(
-            &mut module,
-            "__anc_buf_write",
-            &[ptr_ty, types::I64, types::I64],
-            &[],
-        )?;
-        let drop_buf_id =
-            declare_import(&mut module, "__anc_drop_buf", &[ptr_ty, types::I64], &[])?;
-        let call_cap_id = declare_import(
-            &mut module,
-            "__anc_call_cap",
-            &[ptr_ty, types::I64, ptr_ty, types::I64],
-            &[types::I64],
-        )?;
-
-        let mut entry_sig = module.make_signature();
-        entry_sig.params.push(AbiParam::new(ptr_ty));
-        entry_sig.params.push(AbiParam::new(ptr_ty));
-        entry_sig.returns.push(AbiParam::new(types::I64));
-
-        let func_id = module
-            .declare_function("__anc_entry", Linkage::Export, &entry_sig)
-            .map_err(|e| {
-                RuntimeError::CompileError(format!("failed to declare JIT entrypoint: {e}"))
-            })?;
-
-        let mut ctx = module.make_context();
-        ctx.func.signature = entry_sig;
-
-        let out_of_fuel_ref = module.declare_func_in_func(out_of_fuel_id, &mut ctx.func);
-        let alloc_buf_ref = module.declare_func_in_func(alloc_buf_id, &mut ctx.func);
-        let buf_read_ref = module.declare_func_in_func(buf_read_id, &mut ctx.func);
-        let buf_write_ref = module.declare_func_in_func(buf_write_id, &mut ctx.func);
-        let drop_buf_ref = module.declare_func_in_func(drop_buf_id, &mut ctx.func);
-        let call_cap_ref = module.declare_func_in_func(call_cap_id, &mut ctx.func);
-
-        let mut fb_ctx = FunctionBuilderContext::new();
-        {
-            let mut bx = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-
-            let entry_trampoline = bx.create_block();
-            let mut cl_blocks: Vec<Option<Block>> = vec![None; ir.blocks.len()];
-            for &bid in &rpo {
-                let cl_bb = bx.create_block();
-                for _ in &ir.blocks[bid].params {
-                    bx.append_block_param(cl_bb, types::I64);
-                }
-                cl_blocks[bid] = Some(cl_bb);
-            }
-            let out_of_fuel_block = bx.create_block();
-            let trap_exit_block = bx.create_block();
-
-            // Emit entry trampoline: unpack args from `*const i64` and jump into `bb0`.
-            bx.append_block_params_for_function_params(entry_trampoline);
-            bx.switch_to_block(entry_trampoline);
-            let ctx_ptr = bx.block_params(entry_trampoline)[0];
-            let args_ptr = bx.block_params(entry_trampoline)[1];
-
-            let entry_param_count = ir.blocks[0].params.len();
-            let mut entry_args = Vec::with_capacity(entry_param_count);
-            for k in 0..entry_param_count {
-                let offset = i32::try_from(k * 8).map_err(|_| {
-                    RuntimeError::CompileError("entry parameter offset overflow".into())
-                })?;
-                let arg_val = bx
-                    .ins()
-                    .load(types::I64, MemFlagsData::trusted(), args_ptr, offset);
-                entry_args.push(BlockArg::Value(arg_val));
-            }
-            let entry_cl_block = cl_blocks[0]
-                .ok_or_else(|| RuntimeError::CompileError("missing entry block".into()))?;
-            bx.ins().jump(entry_cl_block, &entry_args);
-
-            let mut val_map: Vec<Option<Value>> = vec![None; ir.values.len()];
-
-            // Lower blocks in RPO so every dominating definition is lowered before its uses.
-            for &bid in &rpo {
-                let bb = &ir.blocks[bid];
-                let cl_bb = cl_blocks[bid].ok_or_else(|| {
-                    RuntimeError::CompileError(format!("missing Cranelift block for bb{bid}"))
-                })?;
-                bx.switch_to_block(cl_bb);
-
-                let cl_params: Vec<Value> = bx.block_params(cl_bb).to_vec();
-                for ((val_id, _ty), cl_val) in bb.params.iter().zip(cl_params) {
-                    set_val(&mut val_map, *val_id, cl_val)?;
-                }
-
-                // Fuel check at basic block entry.
-                let fuel = bx
-                    .ins()
-                    .load(types::I64, MemFlagsData::trusted(), ctx_ptr, 0);
-                let exhausted = bx.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
-                let body_block = bx.create_block();
-                bx.ins()
-                    .brif(exhausted, out_of_fuel_block, &[], body_block, &[]);
-                bx.switch_to_block(body_block);
-                let next_fuel = bx.ins().iadd_imm_s(fuel, -1);
-                bx.ins()
-                    .store(MemFlagsData::trusted(), next_fuel, ctx_ptr, 0);
-
-                for inst in &bb.insts {
-                    let produced: Option<Value> = match &inst.op {
-                        Op::ConstI64(c) => Some(bx.ins().iconst(types::I64, *c)),
-                        Op::ConstBool(b) => Some(bx.ins().iconst(types::I64, i64::from(*b))),
-                        Op::Add(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            Some(bx.ins().iadd(va, vb))
-                        }
-                        Op::Sub(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            Some(bx.ins().isub(va, vb))
-                        }
-                        Op::Mul(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            Some(bx.ins().imul(va, vb))
-                        }
-                        Op::Div(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            let zero = bx.ins().iconst(types::I64, 0);
-                            let one = bx.ins().iconst(types::I64, 1);
-                            let min_val = bx.ins().iconst(types::I64, i64::MIN);
-                            let neg_one = bx.ins().iconst(types::I64, -1);
-                            let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
-                            let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
-                            let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
-                            let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
-                            let use_one = bx.ins().bor(b_is_zero, is_overflow);
-                            let safe_div = bx.ins().select(use_one, one, vb);
-                            let quot = bx.ins().sdiv(va, safe_div);
-                            Some(bx.ins().select(b_is_zero, zero, quot))
-                        }
-                        Op::Rem(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            let zero = bx.ins().iconst(types::I64, 0);
-                            let one = bx.ins().iconst(types::I64, 1);
-                            let min_val = bx.ins().iconst(types::I64, i64::MIN);
-                            let neg_one = bx.ins().iconst(types::I64, -1);
-                            let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
-                            let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
-                            let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
-                            let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
-                            let use_one = bx.ins().bor(b_is_zero, is_overflow);
-                            let safe_div = bx.ins().select(use_one, one, vb);
-                            let rem = bx.ins().srem(va, safe_div);
-                            Some(bx.ins().select(b_is_zero, zero, rem))
-                        }
-                        Op::BitAnd(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            Some(bx.ins().band(va, vb))
-                        }
-                        Op::Select {
-                            cond,
-                            then_val,
-                            else_val,
-                        } => {
-                            let vcond = get_val(&val_map, *cond)?;
-                            let vthen = get_val(&val_map, *then_val)?;
-                            let velse = get_val(&val_map, *else_val)?;
-                            Some(bx.ins().select(vcond, vthen, velse))
-                        }
-                        Op::Eq(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            let cmp = bx.ins().icmp(IntCC::Equal, va, vb);
-                            Some(bx.ins().uextend(types::I64, cmp))
-                        }
-                        Op::Lt(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            let cmp = bx.ins().icmp(IntCC::SignedLessThan, va, vb);
-                            Some(bx.ins().uextend(types::I64, cmp))
-                        }
-                        Op::Gt(a, b) => {
-                            let va = get_val(&val_map, *a)?;
-                            let vb = get_val(&val_map, *b)?;
-                            let cmp = bx.ins().icmp(IntCC::SignedGreaterThan, va, vb);
-                            Some(bx.ins().uextend(types::I64, cmp))
-                        }
-                        Op::Move(a) | Op::BorrowShared(a) | Op::BorrowMut(a) => {
-                            Some(get_val(&val_map, *a)?)
-                        }
-                        Op::AllocBuf(a) => {
-                            let va = get_val(&val_map, *a)?;
-                            let call = bx.ins().call(alloc_buf_ref, &[ctx_ptr, va]);
-                            let handle = bx.inst_results(call)[0];
-                            emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
-                            Some(handle)
-                        }
-                        Op::BufRead(a) => {
-                            let va = get_val(&val_map, *a)?;
-                            let call = bx.ins().call(buf_read_ref, &[ctx_ptr, va]);
-                            let val = bx.inst_results(call)[0];
-                            emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
-                            Some(val)
-                        }
-                        Op::BufWrite { buf, val } => {
-                            let vbuf = get_val(&val_map, *buf)?;
-                            let vval = get_val(&val_map, *val)?;
-                            bx.ins().call(buf_write_ref, &[ctx_ptr, vbuf, vval]);
-                            emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
-                            None
-                        }
-                        Op::Drop(a) => {
-                            let va = get_val(&val_map, *a)?;
-                            bx.ins().call(drop_buf_ref, &[ctx_ptr, va]);
-                            emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
-                            None
-                        }
-                        Op::CallCap { cap, args } => {
-                            let Some(&cap_idx) = cap_indices.get(cap.as_str()) else {
-                                return Err(RuntimeError::UndeclaredCapabilityCall {
-                                    cap: cap.clone(),
-                                });
-                            };
-                            let cap_idx_val = bx.ins().iconst(types::I64, cap_idx as i64);
-                            let (cap_args_ptr, argc_val) = if args.is_empty() {
-                                (bx.ins().iconst(ptr_ty, 0), bx.ins().iconst(types::I64, 0))
-                            } else {
-                                let byte_len = args
-                                    .len()
-                                    .checked_mul(8)
-                                    .and_then(|n| u32::try_from(n).ok())
-                                    .ok_or_else(|| {
-                                        RuntimeError::CompileError(
-                                            "capability argument buffer size overflow".into(),
-                                        )
-                                    })?;
-                                let slot = bx.create_sized_stack_slot(StackSlotData::new(
-                                    StackSlotKind::ExplicitSlot,
-                                    byte_len,
-                                    3,
-                                ));
-                                for (i, arg_id) in args.iter().enumerate() {
-                                    let v = get_val(&val_map, *arg_id)?;
-                                    let offset = i32::try_from(i * 8).map_err(|_| {
-                                        RuntimeError::CompileError(
-                                            "capability stack slot offset overflow".into(),
-                                        )
-                                    })?;
-                                    bx.ins().stack_store(ptr_ty, v, slot, offset);
-                                }
-                                (
-                                    bx.ins().stack_addr(ptr_ty, slot, 0),
-                                    bx.ins().iconst(types::I64, args.len() as i64),
-                                )
-                            };
-                            let call = bx.ins().call(
-                                call_cap_ref,
-                                &[ctx_ptr, cap_idx_val, cap_args_ptr, argc_val],
-                            );
-                            let ret = bx.inst_results(call)[0];
-                            emit_trap_check(&mut bx, ctx_ptr, trap_exit_block);
-                            Some(ret)
-                        }
-                    };
-
-                    if let (Some(res_id), Some(cl_val)) = (inst.result, produced) {
-                        set_val(&mut val_map, res_id, cl_val)?;
-                    }
-                }
-
-                let term = bb.terminator.as_ref().ok_or_else(|| {
-                    RuntimeError::CompileError(format!("block bb{bid} is missing a terminator"))
-                })?;
-                match term {
-                    Terminator::Return(v) => {
-                        let rv = get_val(&val_map, *v)?;
-                        bx.ins().return_(&[rv]);
-                    }
-                    Terminator::Jump { target, args } => {
-                        let target_bb = cl_blocks[target.0 as usize].ok_or_else(|| {
-                            RuntimeError::CompileError(format!(
-                                "missing target block bb{}",
-                                target.0
-                            ))
-                        })?;
-                        let mut bargs = Vec::with_capacity(args.len());
-                        for a in args {
-                            bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
-                        }
-                        bx.ins().jump(target_bb, &bargs);
-                    }
-                    Terminator::Branch {
-                        cond,
-                        then_target,
-                        then_args,
-                        else_target,
-                        else_args,
-                    } => {
-                        let cond_val = get_val(&val_map, *cond)?;
-                        let then_bb = cl_blocks[then_target.0 as usize].ok_or_else(|| {
-                            RuntimeError::CompileError(format!(
-                                "missing then target block bb{}",
-                                then_target.0
-                            ))
-                        })?;
-                        let else_bb = cl_blocks[else_target.0 as usize].ok_or_else(|| {
-                            RuntimeError::CompileError(format!(
-                                "missing else target block bb{}",
-                                else_target.0
-                            ))
-                        })?;
-                        let mut then_bargs = Vec::with_capacity(then_args.len());
-                        for a in then_args {
-                            then_bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
-                        }
-                        let mut else_bargs = Vec::with_capacity(else_args.len());
-                        for a in else_args {
-                            else_bargs.push(BlockArg::Value(get_val(&val_map, *a)?));
-                        }
-                        bx.ins()
-                            .brif(cond_val, then_bb, &then_bargs, else_bb, &else_bargs);
-                    }
-                }
-            }
-
-            // Emit out-of-fuel exit block.
-            bx.switch_to_block(out_of_fuel_block);
-            bx.ins().call(out_of_fuel_ref, &[ctx_ptr]);
-            let zero = bx.ins().iconst(types::I64, 0);
-            bx.ins().return_(&[zero]);
-
-            // Emit generic trap exit block.
-            bx.switch_to_block(trap_exit_block);
-            let zero = bx.ins().iconst(types::I64, 0);
-            bx.ins().return_(&[zero]);
-
-            bx.seal_all_blocks();
-            bx.finalize(target_config);
-        }
-
-        module.define_function(func_id, &mut ctx).map_err(|e| {
-            RuntimeError::CompileError(format!("failed to define JIT function: {e}"))
-        })?;
-        module.clear_context(&mut ctx);
         module.finalize_definitions().map_err(|e| {
             RuntimeError::CompileError(format!("failed to finalize JIT definitions: {e}"))
         })?;

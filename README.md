@@ -154,6 +154,7 @@ Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
 - [x] **Deterministic Projection & Behavioral Diff (`src/projection.rs`, `src/diff.rs`, `tests/poc_e2e.rs`)** — anti-spoofing IR-to-pseudocode and Graphviz DOT renderers paired with boundary + randomized behavioral diffing and `proptest` soundness suites.
 - [x] **Native Model Context Protocol (`--mcp`) Server (`src/mcp.rs`, `tests/mcp_e2e.rs`)** — zero-dependency MCP JSON-RPC 2.0 `stdio` server (`2025-06-18` / `2024-11-05`) exposing IR graph construction, `export_ir`, ownership/borrow verification, Cranelift JIT execution, deterministic projection, and behavioral diffing directly to LLM tool-calling clients while keeping `CapabilityManifest` strictly host-controlled (with optional `--arcade` capability host).
 - [x] **Playable Pure-IR Arcade Showcase (`src/arcade.rs`, `examples/mario.ir.json`, `tests/mario_e2e.rs`)** — a 320×240 60 FPS Mario-style platformer stored solely as a verified `IrFunc` JSON graph (`examples/mario.ir.json`, zero game logic in `.rs` source files), JIT-compiled on startup and executed natively in an interactive `minifb` window (`--run-window`).
+- [x] **Ahead-of-Time (AOT) Native Executable Compilation (`src/aot.rs`, `src/aot_runtime.c`, `cranelift-object`)** — compiles any verified arcade `IrFunc` graph into a standalone native binary (`--build <ir.json> [-o <out>]`) sharing 100% of Cranelift lowering, fuel metering, capability enforcement, and ownership verification with the JIT backend.
 
 ---
 
@@ -163,29 +164,43 @@ Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
 src/
 ├── ir.rs          # Typed SSA/CFG IR nodes (incl. Div, Rem, BitAnd, Select), manifest & arenas
 ├── verify.rs      # Ownership, NLL borrow intervals, dominance, and auto-drop elaboration
-├── jit.rs         # Cranelift 0.139 native JIT backend, fuel metering, and capability sandbox
+├── jit.rs         # Cranelift 0.139 native JIT backend, shared IR lowering, fuel & capability sandbox
+├── aot.rs         # Cranelift ObjectModule AOT backend & native executable linker driver
+├── aot_runtime.c  # Embedded C/Objective-C runtime shim (sandbox, headless runner, macOS AppKit window)
 ├── projection.rs  # Deterministic read-only pseudocode & Graphviz DOT projection
 ├── diff.rs        # Boundary + PRNG behavioral diffing across compiled revisions
 ├── api.rs         # Stateful JSON Agent API (draft mutation, verification gate, export_ir, exec)
 ├── arcade.rs      # 320×240 framebuffer, 256-slot RAM, and vault capability host for arcade IR
 ├── mcp.rs         # Native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
-└── main.rs        # Showcase CLI, --mcp / --json-rpc (--arcade), --project-file & --run-window
+└── main.rs        # Showcase CLI, --mcp / --json-rpc (--arcade), --project-file, --run-window & --build
 examples/
 └── mario.ir.json  # Pure serialized IrFunc graph for a playable Mario-style platformer
 tests/
 ├── poc_e2e.rs     # Property-based fuzzing (proptest), differential oracle, and E2E tests
 ├── mcp_e2e.rs     # MCP protocol negotiation, schema invariants, security, and stdio E2E tests
-└── mario_e2e.rs   # Headless gameplay, verification, and live --mcp --arcade subprocess E2E tests
+└── mario_e2e.rs   # Headless gameplay, JIT/AOT parity, verification, and --mcp --arcade E2E tests
 ```
 
 ### Play & Inspect the Pure-IR Mario Platformer (`examples/mario.ir.json`)
 
 `examples/mario.ir.json` is a verified `IrFunc` graph (`mario_frame(tick, input) -> score`) with **zero game code in `.rs` files**. It uses `ram.load`/`ram.store`, `gfx.clear`/`gfx.rect`, and an `OwnedBuf` (`AllocBuf` → `BorrowMut` → `vault.accumulate` → `BorrowShared` → `vault.inspect` → `[auto-drop]`) every frame.
 
-Launch the playable 60 FPS window (requires the default `window` feature):
+Launch the playable 60 FPS window via JIT (requires the default `window` feature):
 
 ```bash
 cargo run --release -- --run-window examples/mario.ir.json
+```
+
+Or compile it Ahead-of-Time (AOT) into a standalone native executable with zero Rust/Cargo runtime dependency (works even with `--no-default-features`):
+
+```bash
+cargo run --release -- --build examples/mario.ir.json -o ./mario && ./mario
+```
+
+You can also run any AOT-compiled arcade binary headlessly for deterministic verification (prints a JSON summary including a 64-bit FNV-1a framebuffer hash):
+
+```bash
+ANC_HEADLESS_FRAMES=180 ANC_HEADLESS_INPUT=6 ./mario
 ```
 
 Controls:

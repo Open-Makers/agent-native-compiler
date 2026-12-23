@@ -1,3 +1,4 @@
+use agent_native_compiler::aot;
 use agent_native_compiler::api::{self, AgentRequest, AgentResponse, AgentSession};
 use agent_native_compiler::arcade::{ArcadeState, arcade_host, arcade_manifest};
 use agent_native_compiler::diff;
@@ -11,8 +12,9 @@ use agent_native_compiler::verify;
 use agent_native_compiler::{RuntimeError, VerifyError};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +28,8 @@ fn main() {
     let mut arcade_mode = false;
     let mut run_window_path: Option<String> = None;
     let mut project_file_path: Option<String> = None;
+    let mut build_path: Option<String> = None;
+    let mut build_output: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -66,6 +70,39 @@ fn main() {
                 }
                 project_file_path = Some(args[i].clone());
             }
+            "--build" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing <path> argument after `--build`.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                if build_path.is_some() {
+                    eprintln!("Duplicate `--build` flag.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                build_path = Some(args[i].clone());
+            }
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing <output> argument after `{}`.\n", args[i - 1]);
+                    print_usage();
+                    process::exit(2);
+                }
+                if args[i].is_empty() {
+                    eprintln!("Output path after `{}` must not be empty.\n", args[i - 1]);
+                    print_usage();
+                    process::exit(2);
+                }
+                if build_output.is_some() {
+                    eprintln!("Duplicate `-o` / `--output` flag.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                build_output = Some(args[i].clone());
+            }
             other => {
                 eprintln!("Unknown argument: {other}\n");
                 print_usage();
@@ -78,12 +115,19 @@ fn main() {
     let primary_modes = usize::from(mcp_mode)
         + usize::from(json_rpc)
         + usize::from(run_window_path.is_some())
-        + usize::from(project_file_path.is_some());
+        + usize::from(project_file_path.is_some())
+        + usize::from(build_path.is_some());
 
     if primary_modes > 1 {
         eprintln!(
-            "Conflicting mode flags: choose at most one of `--mcp`, `--json-rpc`, `--run-window`, or `--project-file`.\n"
+            "Conflicting mode flags: choose at most one of `--mcp`, `--json-rpc`, `--run-window`, `--project-file`, or `--build`.\n"
         );
+        print_usage();
+        process::exit(2);
+    }
+
+    if build_output.is_some() && build_path.is_none() {
+        eprintln!("`-o` / `--output` can only be used together with `--build <path>`.\n");
         print_usage();
         process::exit(2);
     }
@@ -94,7 +138,7 @@ fn main() {
         process::exit(2);
     }
 
-    if show_dot && (mcp_mode || json_rpc || run_window_path.is_some()) {
+    if show_dot && (mcp_mode || json_rpc || run_window_path.is_some() || build_path.is_some()) {
         eprintln!(
             "`--dot` can only be used with the default demonstration or `--project-file <path>`.\n"
         );
@@ -116,6 +160,8 @@ fn main() {
         run_project_file(&path, show_dot);
     } else if let Some(path) = run_window_path {
         run_window(&path);
+    } else if let Some(path) = build_path {
+        run_build(&path, build_output.as_deref());
     } else {
         run_showcase(show_dot);
     }
@@ -125,7 +171,7 @@ fn print_usage() {
     println!(
         "\
 Agent-Native Compiler PoC
-Typed SSA IR, MIR-style ownership/borrow verification, and Cranelift JIT sandboxing.
+Typed SSA IR, MIR-style ownership/borrow verification, and Cranelift JIT/AOT sandboxing.
 
 USAGE:
   agent-native-compiler                        Run the 5-stage end-to-end PoC demonstration
@@ -135,7 +181,123 @@ USAGE:
   agent-native-compiler --project-file <path> [--dot]
                                                Verify an IR JSON file against the arcade manifest and print its projection
   agent-native-compiler --run-window <path>    Verify, JIT-compile, and execute an IR JSON file in a 60 FPS framebuffer window
+  agent-native-compiler --build <path> [-o <output>]
+                                               Verify and AOT-compile an IR JSON file into a standalone native executable
   agent-native-compiler --help | -h            Print this usage message"
+    );
+}
+
+fn default_build_output_path(input_path: &Path) -> Result<PathBuf, String> {
+    let file_name = input_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            format!(
+                "cannot derive default output name from '{}'",
+                input_path.display()
+            )
+        })?;
+    let stem = if let Some(stripped) = file_name.strip_suffix(".ir.json") {
+        stripped
+    } else {
+        input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_name)
+    };
+    if stem.is_empty() {
+        return Err(format!(
+            "cannot derive non-empty default output name from '{}'",
+            input_path.display()
+        ));
+    }
+    Ok(Path::new(".").join(stem))
+}
+
+fn resolve_parent_and_name(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent)?;
+    Ok((canon_parent, name))
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+
+    if let (Ok(ka), Ok(kb)) = (resolve_parent_and_name(a), resolve_parent_and_name(b))
+        && ka == kb
+    {
+        return true;
+    }
+
+    false
+}
+
+fn run_build(path: &str, output_override: Option<&str>) {
+    let input_path = Path::new(path);
+    let output_path = match output_override {
+        Some(out) => PathBuf::from(out),
+        None => match default_build_output_path(input_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{err}");
+                process::exit(1);
+            }
+        },
+    };
+
+    if paths_refer_to_same_file(input_path, &output_path) {
+        eprintln!(
+            "Refusing to overwrite input IR file '{}' with compiled executable.",
+            input_path.display()
+        );
+        process::exit(1);
+    }
+
+    let func = match load_ir_file(path) {
+        Ok(func) => func,
+        Err(err) => {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+    };
+    let manifest = arcade_manifest();
+    let verified = match verify::verify(&func, &manifest) {
+        Ok(verified) => verified,
+        Err(err) => {
+            eprintln!("IR verification failed for '{path}': {err:?}");
+            process::exit(1);
+        }
+    };
+    if let Err(err) = aot::build_arcade_executable(&verified, &output_path) {
+        eprintln!("{err}");
+        process::exit(1);
+    }
+    let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "Built native executable: {} ({size} bytes)",
+        output_path.display()
     );
 }
 

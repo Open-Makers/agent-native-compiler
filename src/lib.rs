@@ -1,3 +1,4 @@
+pub mod aot;
 pub mod api;
 pub mod arcade;
 pub mod diff;

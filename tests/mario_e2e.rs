@@ -1,8 +1,9 @@
+use agent_native_compiler::aot;
 use agent_native_compiler::api::{AgentRequest, AgentResponse, AgentSession, ProjectionTarget};
 use agent_native_compiler::arcade::{
     ArcadeState, INPUT_JUMP, INPUT_LEFT, INPUT_RESET, INPUT_RIGHT, arcade_host, arcade_manifest,
 };
-use agent_native_compiler::ir::IrFunc;
+use agent_native_compiler::ir::{IrFunc, Op, Terminator, Ty};
 use agent_native_compiler::jit::CompiledFunc;
 use agent_native_compiler::mcp::MAX_MCP_MESSAGE_BYTES;
 use agent_native_compiler::projection;
@@ -10,8 +11,9 @@ use agent_native_compiler::verify;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const RAM_X: usize = 1;
@@ -611,4 +613,432 @@ fn mario_mcp_arcade_subprocess_e2e() {
     drop(stdin);
     let status = child.wait().expect("wait for mcp subprocess");
     assert!(status.success(), "mcp subprocess exited with {status}");
+}
+
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(&root).expect("create CARGO_TARGET_TMPDIR");
+        for _ in 0..64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = root.join(format!("anc-{label}-{}-{seq}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Self { path: candidate },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create test temp dir: {e}"),
+            }
+        }
+        panic!("exhausted attempts to create unique test temp dir");
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fnv1a_framebuffer(fb: &[u32]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &px in fb {
+        let bytes = [
+            (px & 0xff) as u8,
+            ((px >> 8) & 0xff) as u8,
+            ((px >> 16) & 0xff) as u8,
+            0u8,
+        ];
+        for b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[test]
+fn test_aot_build_mario_matches_jit_headless() {
+    let tmp = TestTempDir::new("mario-aot");
+    let out_bin = tmp.path().join("mario_bin");
+
+    let build_out = Command::new(env!("CARGO_BIN_EXE_agent-native-compiler"))
+        .arg("--build")
+        .arg(mario_ir_path())
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("run --build");
+    assert!(
+        build_out.status.success(),
+        "--build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let meta = fs::metadata(&out_bin).expect("compiled binary must exist");
+    assert!(meta.len() > 0, "compiled binary must be non-empty");
+
+    let frames: u64 = 180;
+    let inputs: Vec<i64> = (0..frames)
+        .map(|frame| match frame {
+            0..=4 => 0,
+            5..=55 => INPUT_RIGHT | INPUT_JUMP,
+            56..=62 => INPUT_RIGHT,
+            63..=115 => INPUT_RIGHT | INPUT_JUMP,
+            116..=125 => INPUT_RIGHT,
+            _ => INPUT_RIGHT | INPUT_JUMP,
+        })
+        .collect();
+    let input_csv = inputs
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let run_out = Command::new(&out_bin)
+        .env("ANC_HEADLESS_FRAMES", frames.to_string())
+        .env("ANC_HEADLESS_INPUT", &input_csv)
+        .output()
+        .expect("execute AOT mario_bin");
+    assert!(
+        run_out.status.success(),
+        "AOT binary failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let aot_json: Value = serde_json::from_slice(&run_out.stdout).expect("valid headless JSON");
+
+    // Run exact same 180 scripted frames through Cranelift JIT + arcade_host()
+    let mut jit = MarioHarness::new();
+    let mut last_ret = 0i64;
+    let mut last_fuel = 0u64;
+    let mut total_fuel = 0u64;
+    let mut total_alloc = 0u64;
+    let mut total_drop = 0u64;
+    for &inp in &inputs {
+        let outcome = jit.step(inp);
+        last_ret = outcome.return_value;
+        last_fuel = outcome.fuel_consumed;
+        total_fuel += outcome.fuel_consumed;
+        total_alloc += outcome.buffers_allocated;
+        total_drop += outcome.buffers_dropped;
+    }
+    let jit_hash = fnv1a_framebuffer(&jit.state.lock().unwrap().framebuffer);
+
+    assert!(
+        last_ret >= 100,
+        "scripted Mario run should score at least 100 points, got {last_ret}"
+    );
+    assert_eq!(aot_json["frames"].as_u64(), Some(frames));
+    assert_eq!(aot_json["traps"].as_u64(), Some(0));
+    assert_eq!(aot_json["last_return"].as_i64(), Some(last_ret));
+    assert_eq!(aot_json["last_fuel_consumed"].as_u64(), Some(last_fuel));
+    assert_eq!(aot_json["total_fuel_consumed"].as_u64(), Some(total_fuel));
+    assert_eq!(aot_json["buffers_allocated"].as_u64(), Some(total_alloc));
+    assert_eq!(aot_json["buffers_dropped"].as_u64(), Some(total_drop));
+    assert_eq!(aot_json["live_buffers_remaining"].as_u64(), Some(0));
+    assert_eq!(aot_json["fb_fnv1a"].as_str(), Some(jit_hash.as_str()));
+}
+
+#[test]
+fn test_aot_cli_default_output_and_flag_validation() {
+    let bin = env!("CARGO_BIN_EXE_agent-native-compiler");
+
+    // `-o` without `--build` -> exit code 2
+    let status = Command::new(bin)
+        .args(["-o", "something"])
+        .output()
+        .expect("run -o without --build")
+        .status;
+    assert_eq!(status.code(), Some(2));
+
+    // `--build` + `--mcp` -> exit code 2
+    let status = Command::new(bin)
+        .arg("--build")
+        .arg(mario_ir_path())
+        .arg("--mcp")
+        .output()
+        .expect("run --build --mcp")
+        .status;
+    assert_eq!(status.code(), Some(2));
+
+    // `--build` + `--dot` -> exit code 2
+    let status = Command::new(bin)
+        .arg("--build")
+        .arg(mario_ir_path())
+        .arg("--dot")
+        .output()
+        .expect("run --build --dot")
+        .status;
+    assert_eq!(status.code(), Some(2));
+
+    // `--build` + `--arcade` -> exit code 2
+    let status = Command::new(bin)
+        .arg("--build")
+        .arg(mario_ir_path())
+        .arg("--arcade")
+        .output()
+        .expect("run --build --arcade")
+        .status;
+    assert_eq!(status.code(), Some(2));
+
+    // Default output path strips `.ir.json` -> `./mario` (NOT `./mario.ir`)
+    let tmp = TestTempDir::new("default-out");
+    let build_out = Command::new(bin)
+        .current_dir(tmp.path())
+        .arg("--build")
+        .arg(mario_ir_path())
+        .output()
+        .expect("run --build with default output");
+    assert!(
+        build_out.status.success(),
+        "default --build failed: stderr={}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let default_exe = tmp.path().join("mario");
+    assert!(
+        default_exe.is_file(),
+        "expected default output binary at {}",
+        default_exe.display()
+    );
+    assert!(
+        !tmp.path().join("mario.ir").exists(),
+        "default output must strip .ir.json, not just .json"
+    );
+
+    // Overwrite protection: exact path, symlink, and case-insensitive alias (if FS is case-insensitive)
+    let copied_ir = tmp.path().join("sample.ir.json");
+    fs::copy(mario_ir_path(), &copied_ir).expect("copy sample.ir.json");
+    let orig_bytes = fs::read(&copied_ir).unwrap();
+
+    let same_status = Command::new(bin)
+        .arg("--build")
+        .arg(&copied_ir)
+        .arg("-o")
+        .arg(&copied_ir)
+        .output()
+        .expect("run --build overwriting exact input")
+        .status;
+    assert!(!same_status.success());
+    assert_eq!(fs::read(&copied_ir).unwrap(), orig_bytes);
+
+    let upper_alias = tmp.path().join("SAMPLE.IR.JSON");
+    if upper_alias.exists() {
+        let alias_status = Command::new(bin)
+            .arg("--build")
+            .arg(&copied_ir)
+            .arg("-o")
+            .arg(&upper_alias)
+            .output()
+            .expect("run --build overwriting case-insensitive alias")
+            .status;
+        assert!(
+            !alias_status.success(),
+            "case-insensitive output alias must be rejected before linking"
+        );
+        assert_eq!(fs::read(&copied_ir).unwrap(), orig_bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("sample_link.bin");
+        std::os::unix::fs::symlink(&copied_ir, &link_path).expect("create symlink");
+        let link_status = Command::new(bin)
+            .arg("--build")
+            .arg(&copied_ir)
+            .arg("-o")
+            .arg(&link_path)
+            .output()
+            .expect("run --build overwriting symlink to input")
+            .status;
+        assert!(
+            !link_status.success(),
+            "symlink pointing to input IR must be rejected"
+        );
+        assert_eq!(fs::read(&copied_ir).unwrap(), orig_bytes);
+    }
+
+    // Pixel-write budget trap + true RAM/framebuffer rollback parity under AOT vs JIT
+    // (also uses UTF-8 + hex-adjacent name `budget_éa_trap` to exercise C octal string escaping):
+    // - When input == 1: ram.store(0, 999), gfx.clear(0x445566) x 17 -> exceeds 16x screen budget and traps!
+    // - When input == 0 && tick == 0: ram.store(0, 777), gfx.clear(0x112233), return 777.
+    // - When input == 0 && tick > 0: return ram.load(0) (must still be 777 after rollback!).
+    let (mut f, entry, params) = IrFunc::new("budget_éa_trap", vec![Ty::I64, Ty::I64], Ty::I64);
+    let (b_check_tick, _) = f.add_block(vec![]);
+    let (b_init, _) = f.add_block(vec![]);
+    let (b_read, _) = f.add_block(vec![]);
+    let (b_trap, _) = f.add_block(vec![]);
+
+    let v_zero = f
+        .append_inst(entry, Some(Ty::I64), Op::ConstI64(0))
+        .unwrap();
+    let v_one = f
+        .append_inst(entry, Some(Ty::I64), Op::ConstI64(1))
+        .unwrap();
+    let v_want_trap = f
+        .append_inst(entry, Some(Ty::Bool), Op::Eq(params[1], v_one))
+        .unwrap();
+    f.set_terminator(
+        entry,
+        Terminator::Branch {
+            cond: v_want_trap,
+            then_target: b_trap,
+            then_args: vec![],
+            else_target: b_check_tick,
+            else_args: vec![],
+        },
+    );
+
+    let v_is_tick0 = f
+        .append_inst(b_check_tick, Some(Ty::Bool), Op::Eq(params[0], v_zero))
+        .unwrap();
+    f.set_terminator(
+        b_check_tick,
+        Terminator::Branch {
+            cond: v_is_tick0,
+            then_target: b_init,
+            then_args: vec![],
+            else_target: b_read,
+            else_args: vec![],
+        },
+    );
+
+    // b_init: store 777 in RAM[0] and clear screen to 0x112233
+    let v_777 = f
+        .append_inst(b_init, Some(Ty::I64), Op::ConstI64(777))
+        .unwrap();
+    let v_c1 = f
+        .append_inst(b_init, Some(Ty::I64), Op::ConstI64(0x112233))
+        .unwrap();
+    let v_stored = f
+        .append_inst(
+            b_init,
+            Some(Ty::I64),
+            Op::CallCap {
+                cap: "ram.store".to_string(),
+                args: vec![v_zero, v_777],
+            },
+        )
+        .unwrap();
+    let _ = f.append_inst(
+        b_init,
+        Some(Ty::I64),
+        Op::CallCap {
+            cap: "gfx.clear".to_string(),
+            args: vec![v_c1],
+        },
+    );
+    f.set_terminator(b_init, Terminator::Return(v_stored));
+
+    // b_read: read RAM[0] without touching framebuffer
+    let v_loaded = f
+        .append_inst(
+            b_read,
+            Some(Ty::I64),
+            Op::CallCap {
+                cap: "ram.load".to_string(),
+                args: vec![v_zero],
+            },
+        )
+        .unwrap();
+    f.set_terminator(b_read, Terminator::Return(v_loaded));
+
+    // b_trap: mutate RAM[0] to 999 and clear screen 17 times (> 16x screen pixel budget -> trap!)
+    let v_999 = f
+        .append_inst(b_trap, Some(Ty::I64), Op::ConstI64(999))
+        .unwrap();
+    let v_c2 = f
+        .append_inst(b_trap, Some(Ty::I64), Op::ConstI64(0x445566))
+        .unwrap();
+    let _ = f.append_inst(
+        b_trap,
+        Some(Ty::I64),
+        Op::CallCap {
+            cap: "ram.store".to_string(),
+            args: vec![v_zero, v_999],
+        },
+    );
+    let mut last_clear = v_999;
+    for _ in 0..17 {
+        last_clear = f
+            .append_inst(
+                b_trap,
+                Some(Ty::I64),
+                Op::CallCap {
+                    cap: "gfx.clear".to_string(),
+                    args: vec![v_c2],
+                },
+            )
+            .unwrap();
+    }
+    f.set_terminator(b_trap, Terminator::Return(last_clear));
+
+    let manifest = arcade_manifest();
+    let verified = verify::verify(&f, &manifest).expect("budget_éa_trap must verify");
+
+    // Check JIT behavior + snapshot rollback
+    let compiled = CompiledFunc::compile(&verified).expect("JIT compile");
+    let state = Arc::new(Mutex::new(ArcadeState::new()));
+    let host = arcade_host(Arc::clone(&state));
+    let jit_f0 = compiled.call(&[0, 0], &host).expect("frame 0 must succeed");
+    assert_eq!(jit_f0.return_value, 777);
+    let jit_hash_f0 = fnv1a_framebuffer(&state.lock().unwrap().framebuffer);
+    let snap = state.lock().unwrap().clone();
+
+    let jit_f1 = compiled.call(&[1, 1], &host);
+    assert!(jit_f1.is_err(), "frame 1 must trap on pixel-write budget");
+    *state.lock().unwrap() = snap;
+    let jit_f2 = compiled
+        .call(&[1, 0], &host)
+        .expect("frame 2 after rollback must succeed");
+    assert_eq!(jit_f2.return_value, 777);
+
+    // Build AOT binary directly via `aot::build_arcade_executable`
+    let trap_bin = tmp.path().join("budget_trap_bin");
+    aot::build_arcade_executable(&verified, &trap_bin).expect("AOT build budget_éa_trap");
+
+    // Default headless behavior: trap on frame 1 exits non-zero
+    let aot_fail = Command::new(&trap_bin)
+        .env("ANC_HEADLESS_FRAMES", "2")
+        .env("ANC_HEADLESS_INPUT", "0,1")
+        .output()
+        .expect("run trap_bin 2 frames strict");
+    assert!(
+        !aot_fail.status.success(),
+        "frame 1 must trap and exit non-zero in strict headless mode"
+    );
+    let stderr = String::from_utf8_lossy(&aot_fail.stderr);
+    assert!(
+        stderr.contains("Runtime trap"),
+        "expected trap diagnostic on stderr, got: {stderr}"
+    );
+
+    // Continue-on-trap mode: frame 0 sets RAM[0]=777 & fb=0x112233, frame 1 writes RAM[0]=999 & fb=0x445566 then traps,
+    // frame 2 reads RAM[0] -> proves both RAM[0]==777 and framebuffer==0x112233 were rolled back!
+    let aot_recover = Command::new(&trap_bin)
+        .env("ANC_HEADLESS_FRAMES", "3")
+        .env("ANC_HEADLESS_INPUT", "0,1,0")
+        .env("ANC_HEADLESS_CONTINUE_ON_TRAP", "1")
+        .output()
+        .expect("run trap_bin 3 frames with rollback");
+    assert!(
+        aot_recover.status.success(),
+        "continue-on-trap run failed: stderr={}",
+        String::from_utf8_lossy(&aot_recover.stderr)
+    );
+    let recover_json: Value = serde_json::from_slice(&aot_recover.stdout).unwrap();
+    assert_eq!(recover_json["traps"].as_u64(), Some(1));
+    assert_eq!(recover_json["last_return"].as_i64(), Some(777));
+    assert_eq!(
+        recover_json["fb_fnv1a"].as_str(),
+        Some(jit_hash_f0.as_str()),
+        "AOT framebuffer must roll back to pre-trap state"
+    );
 }
