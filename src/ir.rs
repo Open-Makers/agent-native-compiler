@@ -38,6 +38,14 @@ pub enum Op {
     Add(ValueId, ValueId),
     Sub(ValueId, ValueId),
     Mul(ValueId, ValueId),
+    Div(ValueId, ValueId),
+    Rem(ValueId, ValueId),
+    BitAnd(ValueId, ValueId),
+    Select {
+        cond: ValueId,
+        then_val: ValueId,
+        else_val: ValueId,
+    },
     Eq(ValueId, ValueId),
     Lt(ValueId, ValueId),
     Gt(ValueId, ValueId),
@@ -46,8 +54,14 @@ pub enum Op {
     BorrowShared(ValueId),
     BorrowMut(ValueId),
     BufRead(ValueId),
-    BufWrite { buf: ValueId, val: ValueId },
-    CallCap { cap: String, args: Vec<ValueId> },
+    BufWrite {
+        buf: ValueId,
+        val: ValueId,
+    },
+    CallCap {
+        cap: String,
+        args: Vec<ValueId>,
+    },
     Drop(ValueId),
 }
 

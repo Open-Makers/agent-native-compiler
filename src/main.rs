@@ -1,25 +1,35 @@
-use agent_native_compiler::api::{AgentRequest, AgentResponse, AgentSession};
+use agent_native_compiler::api::{self, AgentRequest, AgentResponse, AgentSession};
+use agent_native_compiler::arcade::{ArcadeState, arcade_host, arcade_manifest};
 use agent_native_compiler::diff;
 use agent_native_compiler::ir::{
     BlockId, CapSig, CapabilityManifest, IrFunc, Op, Terminator, Ty, ValueId,
 };
 use agent_native_compiler::jit::{CapArg, CompiledFunc, HostBindings};
 use agent_native_compiler::mcp::{self, BoundedLine, MAX_MCP_MESSAGE_BYTES, read_bounded_line};
+use agent_native_compiler::projection;
+use agent_native_compiler::verify;
 use agent_native_compiler::{RuntimeError, VerifyError};
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::process;
 use std::sync::{Arc, Mutex};
+
+const MAX_IR_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut show_dot = false;
     let mut json_rpc = false;
     let mut mcp_mode = false;
+    let mut arcade_mode = false;
+    let mut run_window_path: Option<String> = None;
+    let mut project_file_path: Option<String> = None;
 
-    for arg in &args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--help" | "-h" => {
                 print_usage();
                 return;
@@ -27,32 +37,85 @@ fn main() {
             "--dot" => show_dot = true,
             "--json-rpc" => json_rpc = true,
             "--mcp" => mcp_mode = true,
+            "--arcade" => arcade_mode = true,
+            "--run-window" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing <path> argument after `--run-window`.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                if run_window_path.is_some() {
+                    eprintln!("Duplicate `--run-window` flag.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                run_window_path = Some(args[i].clone());
+            }
+            "--project-file" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing <path> argument after `--project-file`.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                if project_file_path.is_some() {
+                    eprintln!("Duplicate `--project-file` flag.\n");
+                    print_usage();
+                    process::exit(2);
+                }
+                project_file_path = Some(args[i].clone());
+            }
             other => {
                 eprintln!("Unknown argument: {other}\n");
                 print_usage();
                 process::exit(2);
             }
         }
+        i += 1;
     }
 
-    if (mcp_mode && json_rpc) || (mcp_mode && show_dot) || (json_rpc && show_dot) {
+    let primary_modes = usize::from(mcp_mode)
+        + usize::from(json_rpc)
+        + usize::from(run_window_path.is_some())
+        + usize::from(project_file_path.is_some());
+
+    if primary_modes > 1 {
         eprintln!(
-            "Conflicting mode flags: choose at most one of `--mcp`, `--json-rpc`, or `--dot`.\n"
+            "Conflicting mode flags: choose at most one of `--mcp`, `--json-rpc`, `--run-window`, or `--project-file`.\n"
+        );
+        print_usage();
+        process::exit(2);
+    }
+
+    if arcade_mode && !(mcp_mode || json_rpc) {
+        eprintln!("`--arcade` can only be used together with `--mcp` or `--json-rpc`.\n");
+        print_usage();
+        process::exit(2);
+    }
+
+    if show_dot && (mcp_mode || json_rpc || run_window_path.is_some()) {
+        eprintln!(
+            "`--dot` can only be used with the default demonstration or `--project-file <path>`.\n"
         );
         print_usage();
         process::exit(2);
     }
 
     if mcp_mode {
-        if let Err(err) = run_mcp() {
+        if let Err(err) = run_mcp(arcade_mode) {
             eprintln!("MCP stdio I/O error: {err}");
             process::exit(1);
         }
     } else if json_rpc {
-        if let Err(err) = run_json_rpc() {
+        if let Err(err) = run_json_rpc(arcade_mode) {
             eprintln!("JSON-RPC I/O error: {err}");
             process::exit(1);
         }
+    } else if let Some(path) = project_file_path {
+        run_project_file(&path, show_dot);
+    } else if let Some(path) = run_window_path {
+        run_window(&path);
     } else {
         run_showcase(show_dot);
     }
@@ -65,12 +128,186 @@ Agent-Native Compiler PoC
 Typed SSA IR, MIR-style ownership/borrow verification, and Cranelift JIT sandboxing.
 
 USAGE:
-  agent-native-compiler              Run the 5-stage end-to-end PoC demonstration
-  agent-native-compiler --dot        Run the demonstration and print the full Graphviz DOT CFG of verified v2
-  agent-native-compiler --json-rpc   Start an interactive newline-delimited JSON Agent API server on stdin/stdout
-  agent-native-compiler --mcp        Start a Model Context Protocol (MCP) JSON-RPC 2.0 server on stdin/stdout
-  agent-native-compiler --help | -h  Print this usage message"
+  agent-native-compiler                        Run the 5-stage end-to-end PoC demonstration
+  agent-native-compiler --dot                  Run the demonstration and print the full Graphviz DOT CFG of verified v2
+  agent-native-compiler --json-rpc [--arcade]  Start an interactive newline-delimited JSON Agent API server on stdin/stdout
+  agent-native-compiler --mcp [--arcade]       Start a Model Context Protocol (MCP) JSON-RPC 2.0 server on stdin/stdout
+  agent-native-compiler --project-file <path> [--dot]
+                                               Verify an IR JSON file against the arcade manifest and print its projection
+  agent-native-compiler --run-window <path>    Verify, JIT-compile, and execute an IR JSON file in a 60 FPS framebuffer window
+  agent-native-compiler --help | -h            Print this usage message"
     );
+}
+
+fn load_ir_file(path: &str) -> Result<IrFunc, String> {
+    let file = File::open(path).map_err(|err| format!("failed to open IR file '{path}': {err}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IR_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read IR file '{path}': {err}"))?;
+    if bytes.len() as u64 > MAX_IR_FILE_BYTES {
+        return Err(format!(
+            "IR file '{path}' exceeds maximum size of {MAX_IR_FILE_BYTES} bytes"
+        ));
+    }
+    let func: IrFunc = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("failed to parse IR JSON from '{path}': {err}"))?;
+    api::validate_ir_limits(&func)?;
+    Ok(func)
+}
+
+fn run_project_file(path: &str, show_dot: bool) {
+    let func = match load_ir_file(path) {
+        Ok(func) => func,
+        Err(err) => {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+    };
+    let manifest = arcade_manifest();
+    let verified = match verify::verify(&func, &manifest) {
+        Ok(verified) => verified,
+        Err(err) => {
+            eprintln!("IR verification failed for '{path}': {err:?}");
+            process::exit(1);
+        }
+    };
+    println!("{}", projection::render_pseudocode(verified.ir()));
+    if show_dot {
+        println!("{}", projection::render_dot(verified.ir()));
+    }
+}
+
+#[cfg(feature = "window")]
+fn run_window(path: &str) {
+    use agent_native_compiler::arcade::{
+        INPUT_JUMP, INPUT_LEFT, INPUT_RESET, INPUT_RIGHT, SCREEN_H, SCREEN_W,
+    };
+    use minifb::{Key, Scale, Window, WindowOptions};
+
+    let func = match load_ir_file(path) {
+        Ok(func) => func,
+        Err(err) => {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+    };
+    let manifest = arcade_manifest();
+    let verified = match verify::verify(&func, &manifest) {
+        Ok(verified) => verified,
+        Err(err) => {
+            eprintln!("IR verification failed for '{path}': {err:?}");
+            process::exit(1);
+        }
+    };
+    let entry_params = &verified.ir().blocks[0].params;
+    if entry_params.len() != 2
+        || entry_params[0].1 != Ty::I64
+        || entry_params[1].1 != Ty::I64
+        || verified.ir().ret_ty != Ty::I64
+    {
+        eprintln!(
+            "`--run-window` requires entry signature `(tick: I64, input: I64) -> I64`, got `{:?} -> {:?}`.",
+            entry_params.iter().map(|(_, ty)| *ty).collect::<Vec<_>>(),
+            verified.ir().ret_ty
+        );
+        process::exit(1);
+    }
+    let func_name = verified.ir().name.clone();
+    let compiled = match CompiledFunc::compile(&verified) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            eprintln!("JIT compilation failed for '{path}': {err:?}");
+            process::exit(1);
+        }
+    };
+
+    let state = Arc::new(Mutex::new(ArcadeState::new()));
+    let host = arcade_host(Arc::clone(&state));
+
+    let title = format!("Agent-Native Compiler - {func_name}");
+    let mut window = match Window::new(
+        &title,
+        SCREEN_W,
+        SCREEN_H,
+        WindowOptions {
+            scale: Scale::X2,
+            ..WindowOptions::default()
+        },
+    ) {
+        Ok(window) => window,
+        Err(err) => {
+            eprintln!("failed to open framebuffer window: {err}");
+            process::exit(1);
+        }
+    };
+    window.set_target_fps(60);
+
+    let mut tick: i64 = 0;
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let mut input_mask: i64 = 0;
+        if window.is_key_down(Key::Left) || window.is_key_down(Key::A) {
+            input_mask |= INPUT_LEFT;
+        }
+        if window.is_key_down(Key::Right) || window.is_key_down(Key::D) {
+            input_mask |= INPUT_RIGHT;
+        }
+        if window.is_key_down(Key::Space)
+            || window.is_key_down(Key::Up)
+            || window.is_key_down(Key::W)
+        {
+            input_mask |= INPUT_JUMP;
+        }
+        if window.is_key_down(Key::R) {
+            input_mask |= INPUT_RESET;
+        }
+
+        let restore = host.snapshot();
+
+        match compiled.call(&[tick, input_mask], &host) {
+            Ok(outcome) => {
+                if tick % 15 == 0 {
+                    window.set_title(&format!(
+                        "Agent-Native Compiler - {func_name} | return={} | fuel={}",
+                        outcome.return_value, outcome.fuel_consumed
+                    ));
+                }
+                let fb = match state.lock() {
+                    Ok(guard) => guard.framebuffer.clone(),
+                    Err(poisoned) => poisoned.into_inner().framebuffer.clone(),
+                };
+                if let Err(err) = window.update_with_buffer(&fb, SCREEN_W, SCREEN_H) {
+                    eprintln!("window buffer update failed: {err}");
+                    break;
+                }
+                tick = tick.wrapping_add(1);
+            }
+            Err(err) => {
+                if let Some(restore) = restore {
+                    restore();
+                }
+                window.set_title(&format!(
+                    "Agent-Native Compiler - {func_name} | trap on tick {tick}: {err:?}"
+                ));
+                let fb = match state.lock() {
+                    Ok(guard) => guard.framebuffer.clone(),
+                    Err(poisoned) => poisoned.into_inner().framebuffer.clone(),
+                };
+                if let Err(update_err) = window.update_with_buffer(&fb, SCREEN_W, SCREEN_H) {
+                    eprintln!("window buffer update failed: {update_err}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "window"))]
+fn run_window(_path: &str) {
+    eprintln!(
+        "`--run-window` requires the `window` Cargo feature, which was disabled when building this binary."
+    );
+    process::exit(2);
 }
 
 fn build_host_bindings(audit_log: Arc<Mutex<Vec<i64>>>) -> HostBindings {
@@ -185,19 +422,26 @@ fn build_showcase_manifest() -> CapabilityManifest {
     }
 }
 
-fn run_mcp() -> io::Result<()> {
-    let manifest = build_json_rpc_manifest();
-    let audit_log = Arc::new(Mutex::new(Vec::new()));
-    let host = build_host_bindings(audit_log);
-    let mut session = AgentSession::new(manifest);
+fn build_server_session(arcade_mode: bool) -> (AgentSession, HostBindings) {
+    if arcade_mode {
+        let state = Arc::new(Mutex::new(ArcadeState::new()));
+        let host = arcade_host(state);
+        (AgentSession::new(arcade_manifest()), host)
+    } else {
+        let manifest = build_json_rpc_manifest();
+        let audit_log = Arc::new(Mutex::new(Vec::new()));
+        let host = build_host_bindings(audit_log);
+        (AgentSession::new(manifest), host)
+    }
+}
+
+fn run_mcp(arcade_mode: bool) -> io::Result<()> {
+    let (mut session, host) = build_server_session(arcade_mode);
     mcp::run_stdio(&mut session, &host)
 }
 
-fn run_json_rpc() -> io::Result<()> {
-    let manifest = build_json_rpc_manifest();
-    let audit_log = Arc::new(Mutex::new(Vec::new()));
-    let host = build_host_bindings(audit_log);
-    let mut session = AgentSession::new(manifest);
+fn run_json_rpc(arcade_mode: bool) -> io::Result<()> {
+    let (mut session, host) = build_server_session(arcade_mode);
 
     let stdin = io::stdin();
     let stdout = io::stdout();

@@ -4,12 +4,17 @@ version = "0.1.0"
 edition = "2024"
 description = "Agent-native compiler PoC: typed IR graph, MIR-style ownership/borrow verifier, and Cranelift JIT sandbox"
 
+[features]
+default = ["window"]
+window = ["dep:minifb"]
+
 [dependencies]
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"
 cranelift-jit = "0.139.1"
 cranelift-module = "0.139.1"
 cranelift-native = "0.139.1"
+minifb = { version = "0.28", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

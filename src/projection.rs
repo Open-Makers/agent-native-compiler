@@ -58,6 +58,19 @@ fn fmt_op(op: &Op) -> String {
         Op::Add(a, b) => format!("add({}, {})", fmt_val(*a), fmt_val(*b)),
         Op::Sub(a, b) => format!("sub({}, {})", fmt_val(*a), fmt_val(*b)),
         Op::Mul(a, b) => format!("mul({}, {})", fmt_val(*a), fmt_val(*b)),
+        Op::Div(a, b) => format!("div({}, {})", fmt_val(*a), fmt_val(*b)),
+        Op::Rem(a, b) => format!("rem({}, {})", fmt_val(*a), fmt_val(*b)),
+        Op::BitAnd(a, b) => format!("bit_and({}, {})", fmt_val(*a), fmt_val(*b)),
+        Op::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "select({}, {}, {})",
+            fmt_val(*cond),
+            fmt_val(*then_val),
+            fmt_val(*else_val)
+        ),
         Op::Eq(a, b) => format!("eq({}, {})", fmt_val(*a), fmt_val(*b)),
         Op::Lt(a, b) => format!("lt({}, {})", fmt_val(*a), fmt_val(*b)),
         Op::Gt(a, b) => format!("gt({}, {})", fmt_val(*a), fmt_val(*b)),
@@ -319,7 +332,7 @@ mod tests {
             max_fuel: 5000,
             max_live_buffers: 8,
         };
-        let verified = VerifiedFunc::from_verified_parts(f.clone(), manifest);
+        let verified = VerifiedFunc::from_verified_parts(f.clone(), f.clone(), manifest);
         let rendered = render_verified_pseudocode(&verified);
 
         let expected_header =

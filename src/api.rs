@@ -12,6 +12,23 @@ const MAX_DRAFT_VALUES: usize = 16_384;
 const MAX_DRAFT_INSTS_PER_BLOCK: usize = 4_096;
 const MAX_DIFF_RANDOM_CASES: usize = 1_024;
 
+pub fn validate_ir_limits(func: &IrFunc) -> Result<(), String> {
+    if func.blocks.len() > MAX_DRAFT_BLOCKS
+        || func.values.len() > MAX_DRAFT_VALUES
+        || func
+            .blocks
+            .iter()
+            .any(|b| b.insts.len() > MAX_DRAFT_INSTS_PER_BLOCK)
+    {
+        return Err(format!(
+            "IR size ({} blocks, {} values) exceeds draft limits ({MAX_DRAFT_BLOCKS} blocks, {MAX_DRAFT_VALUES} values, {MAX_DRAFT_INSTS_PER_BLOCK} insts/block)",
+            func.blocks.len(),
+            func.values.len()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTarget {
@@ -48,6 +65,9 @@ pub enum AgentRequest {
         args: Vec<i64>,
     },
     Project {
+        target: Option<ProjectionTarget>,
+    },
+    ExportIr {
         target: Option<ProjectionTarget>,
     },
     BehavioralDiff {
@@ -102,6 +122,9 @@ pub enum AgentResponse {
     Projected {
         pseudocode: String,
         dot: String,
+    },
+    IrExported {
+        func: IrFunc,
     },
     DiffCompleted {
         report: BehavioralDiffReport,
@@ -254,20 +277,8 @@ impl AgentSession {
                 AgentResponse::TerminatorSet { block }
             }
             AgentRequest::LoadIr { func } => {
-                if func.blocks.len() > MAX_DRAFT_BLOCKS
-                    || func.values.len() > MAX_DRAFT_VALUES
-                    || func
-                        .blocks
-                        .iter()
-                        .any(|b| b.insts.len() > MAX_DRAFT_INSTS_PER_BLOCK)
-                {
-                    return AgentResponse::ProtocolError {
-                        message: format!(
-                            "IR size ({} blocks, {} values) exceeds draft limits ({MAX_DRAFT_BLOCKS} blocks, {MAX_DRAFT_VALUES} values, {MAX_DRAFT_INSTS_PER_BLOCK} insts/block)",
-                            func.blocks.len(),
-                            func.values.len()
-                        ),
-                    };
+                if let Err(message) = validate_ir_limits(&func) {
+                    return AgentResponse::ProtocolError { message };
                 }
                 let name = func.name.clone();
                 let blocks = func.blocks.len();
@@ -310,9 +321,15 @@ impl AgentSession {
                         message: "no committed active function to execute".into(),
                     };
                 };
+                let restore = host.snapshot();
                 match active.call(&args, host) {
                     Ok(outcome) => AgentResponse::Executed { outcome },
-                    Err(error) => AgentResponse::RuntimeFailed { error },
+                    Err(error) => {
+                        if let Some(restore) = restore {
+                            restore();
+                        }
+                        AgentResponse::RuntimeFailed { error }
+                    }
                 }
             }
             AgentRequest::Project { target } => match target.unwrap_or(ProjectionTarget::Active) {
@@ -337,6 +354,28 @@ impl AgentSession {
                     AgentResponse::Projected {
                         pseudocode: projection::render_pseudocode(draft),
                         dot: projection::render_dot(draft),
+                    }
+                }
+            },
+            AgentRequest::ExportIr { target } => match target.unwrap_or(ProjectionTarget::Active) {
+                ProjectionTarget::Active => {
+                    let Some(active) = self.active.as_ref() else {
+                        return AgentResponse::ProtocolError {
+                            message: "no committed active function to export".into(),
+                        };
+                    };
+                    AgentResponse::IrExported {
+                        func: active.verified().raw_ir().clone(),
+                    }
+                }
+                ProjectionTarget::Draft => {
+                    let Some(draft) = self.draft.as_ref() else {
+                        return AgentResponse::ProtocolError {
+                            message: "no draft function to export".into(),
+                        };
+                    };
+                    AgentResponse::IrExported {
+                        func: draft.clone(),
                     }
                 }
             },

@@ -1,4 +1,5 @@
 pub mod api;
+pub mod arcade;
 pub mod diff;
 pub mod ir;
 pub mod jit;
@@ -16,13 +17,26 @@ use std::collections::BTreeMap;
 /// guaranteeing at the type level that `jit::compile` never lowers unverified IR.
 #[derive(Debug, Clone)]
 pub struct VerifiedFunc {
+    raw_func: IrFunc,
     func: IrFunc,
     manifest: CapabilityManifest,
 }
 
 impl VerifiedFunc {
-    pub(crate) fn from_verified_parts(func: IrFunc, manifest: CapabilityManifest) -> Self {
-        Self { func, manifest }
+    pub(crate) fn from_verified_parts(
+        raw_func: IrFunc,
+        func: IrFunc,
+        manifest: CapabilityManifest,
+    ) -> Self {
+        Self {
+            raw_func,
+            func,
+            manifest,
+        }
+    }
+
+    pub fn raw_ir(&self) -> &IrFunc {
+        &self.raw_func
     }
 
     pub fn ir(&self) -> &IrFunc {

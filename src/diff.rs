@@ -161,8 +161,16 @@ where
     let mut new_ok_count: u64 = 0;
     let mut leaked_buffers_detected: usize = 0;
 
+    let restore = host.snapshot();
+
     for inputs in cases {
+        if let Some(r) = &restore {
+            r();
+        }
         let old_exec = old_fn.call(&inputs, host);
+        if let Some(r) = &restore {
+            r();
+        }
         let new_exec = new_fn.call(&inputs, host);
 
         if let Ok(ref o) = old_exec {
@@ -198,6 +206,10 @@ where
                 reason,
             });
         }
+    }
+
+    if let Some(r) = &restore {
+        r();
     }
 
     let avg_old_fuel = if old_ok_count > 0 {

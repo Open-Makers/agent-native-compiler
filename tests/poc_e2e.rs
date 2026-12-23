@@ -397,15 +397,28 @@ enum ExprStep {
     Add(usize, usize),
     Sub(usize, usize),
     Mul(usize, usize),
+    Div(usize, usize),
+    Rem(usize, usize),
+    BitAnd(usize, usize),
     BufRoundTrip { init: usize, write: usize },
+}
+
+fn boundary_or_any_i64() -> impl Strategy<Value = i64> {
+    prop_oneof![
+        prop::sample::select(vec![0, 1, -1, 2, -2, i64::MIN, i64::MAX]),
+        any::<i64>(),
+    ]
 }
 
 fn expr_step_strategy() -> impl Strategy<Value = ExprStep> {
     prop_oneof![
-        any::<i64>().prop_map(ExprStep::Const),
+        boundary_or_any_i64().prop_map(ExprStep::Const),
         (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::Add(l, r)),
         (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::Sub(l, r)),
         (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::Mul(l, r)),
+        (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::Div(l, r)),
+        (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::Rem(l, r)),
+        (0usize..32, 0usize..32).prop_map(|(l, r)| ExprStep::BitAnd(l, r)),
         (0usize..32, 0usize..32).prop_map(|(init, write)| ExprStep::BufRoundTrip { init, write }),
     ]
 }
@@ -429,6 +442,15 @@ fn build_expr_ir(steps: &[ExprStep]) -> IrFunc {
             ExprStep::Mul(l, r) => func
                 .append_inst(bb0, Some(Ty::I64), Op::Mul(vals[l % len], vals[r % len]))
                 .expect("Mul produces I64"),
+            ExprStep::Div(l, r) => func
+                .append_inst(bb0, Some(Ty::I64), Op::Div(vals[l % len], vals[r % len]))
+                .expect("Div produces I64"),
+            ExprStep::Rem(l, r) => func
+                .append_inst(bb0, Some(Ty::I64), Op::Rem(vals[l % len], vals[r % len]))
+                .expect("Rem produces I64"),
+            ExprStep::BitAnd(l, r) => func
+                .append_inst(bb0, Some(Ty::I64), Op::BitAnd(vals[l % len], vals[r % len]))
+                .expect("BitAnd produces I64"),
             ExprStep::BufRoundTrip { init, write } => {
                 let buf = func
                     .append_inst(bb0, Some(Ty::OwnedBuf), Op::AllocBuf(vals[init % len]))
@@ -468,6 +490,27 @@ fn eval_expr_reference(steps: &[ExprStep], a: i64, b: i64) -> i64 {
             ExprStep::Add(l, r) => vals[l % len].wrapping_add(vals[r % len]),
             ExprStep::Sub(l, r) => vals[l % len].wrapping_sub(vals[r % len]),
             ExprStep::Mul(l, r) => vals[l % len].wrapping_mul(vals[r % len]),
+            ExprStep::Div(l, r) => {
+                let lhs = vals[l % len];
+                let rhs = vals[r % len];
+                if rhs == 0 {
+                    0
+                } else if lhs == i64::MIN && rhs == -1 {
+                    i64::MIN
+                } else {
+                    lhs / rhs
+                }
+            }
+            ExprStep::Rem(l, r) => {
+                let lhs = vals[l % len];
+                let rhs = vals[r % len];
+                if rhs == 0 || (lhs == i64::MIN && rhs == -1) {
+                    0
+                } else {
+                    lhs % rhs
+                }
+            }
+            ExprStep::BitAnd(l, r) => vals[l % len] & vals[r % len],
             ExprStep::BufRoundTrip { init: _, write } => vals[write % len],
         };
         vals.push(next);
@@ -1448,6 +1491,159 @@ fn runtime_defense_in_depth_blocks_write_on_shared_borrow_capability() {
     assert_eq!(outcome.return_value, 42);
     assert_eq!(outcome.live_buffers_remaining, 0);
     assert_eq!(outcome.buffers_allocated, outcome.buffers_dropped);
+}
+
+#[test]
+fn scalar_div_rem_bitand_and_select_edge_cases() {
+    let manifest = CapabilityManifest::default();
+    let host = HostBindings::new();
+
+    // Div edge cases: (x, 0) => 0, (i64::MIN, -1) => i64::MIN, (i64::MIN, 1) => i64::MIN, (-7, 2) => -3, (7, -2) => -3
+    let (mut div_func, bb0, p) = IrFunc::new("div_fn", vec![Ty::I64, Ty::I64], Ty::I64);
+    let q = div_func
+        .append_inst(bb0, Some(Ty::I64), Op::Div(p[0], p[1]))
+        .expect("Div");
+    div_func.set_terminator(bb0, Terminator::Return(q));
+    let div_compiled = CompiledFunc::compile(&verify(&div_func, &manifest).expect("div verify"))
+        .expect("div compile");
+    for (a, b, expected) in [
+        (42, 0, 0),
+        (0, 0, 0),
+        (i64::MIN, 0, 0),
+        (i64::MIN, -1, i64::MIN),
+        (i64::MIN, 1, i64::MIN),
+        (-7, 2, -3),
+        (7, -2, -3),
+        (100, 7, 14),
+    ] {
+        let out = div_compiled
+            .call(&[a, b], &host)
+            .expect("Div must be trap-free");
+        assert_eq!(out.return_value, expected, "div({a}, {b})");
+    }
+
+    // Rem edge cases: (x, 0) => 0, (i64::MIN, -1) => 0, (i64::MIN, 1) => 0, (-7, 2) => -1, (7, -2) => 1
+    let (mut rem_func, bb0, p) = IrFunc::new("rem_fn", vec![Ty::I64, Ty::I64], Ty::I64);
+    let r = rem_func
+        .append_inst(bb0, Some(Ty::I64), Op::Rem(p[0], p[1]))
+        .expect("Rem");
+    rem_func.set_terminator(bb0, Terminator::Return(r));
+    let rem_compiled = CompiledFunc::compile(&verify(&rem_func, &manifest).expect("rem verify"))
+        .expect("rem compile");
+    for (a, b, expected) in [
+        (42, 0, 0),
+        (0, 0, 0),
+        (i64::MIN, 0, 0),
+        (i64::MIN, -1, 0),
+        (i64::MIN, 1, 0),
+        (-7, 2, -1),
+        (7, -2, 1),
+        (100, 7, 2),
+    ] {
+        let out = rem_compiled
+            .call(&[a, b], &host)
+            .expect("Rem must be trap-free");
+        assert_eq!(out.return_value, expected, "rem({a}, {b})");
+    }
+
+    // BitAnd edge cases
+    let (mut and_func, bb0, p) = IrFunc::new("bitand_fn", vec![Ty::I64, Ty::I64], Ty::I64);
+    let ba = and_func
+        .append_inst(bb0, Some(Ty::I64), Op::BitAnd(p[0], p[1]))
+        .expect("BitAnd");
+    and_func.set_terminator(bb0, Terminator::Return(ba));
+    let and_compiled = CompiledFunc::compile(&verify(&and_func, &manifest).expect("bitand verify"))
+        .expect("bitand compile");
+    for (a, b) in [(0b1011, 0b0110), (-1, 0xFF), (i64::MIN, i64::MAX), (15, 4)] {
+        let out = and_compiled.call(&[a, b], &host).expect("BitAnd");
+        assert_eq!(out.return_value, a & b, "bit_and({a}, {b})");
+    }
+
+    // Select on I64
+    let (mut sel_i64, bb0, p) = IrFunc::new("sel_i64", vec![Ty::Bool, Ty::I64, Ty::I64], Ty::I64);
+    let chosen = sel_i64
+        .append_inst(
+            bb0,
+            Some(Ty::I64),
+            Op::Select {
+                cond: p[0],
+                then_val: p[1],
+                else_val: p[2],
+            },
+        )
+        .expect("Select I64");
+    sel_i64.set_terminator(bb0, Terminator::Return(chosen));
+    let sel_i64_compiled =
+        CompiledFunc::compile(&verify(&sel_i64, &manifest).expect("select i64 verify"))
+            .expect("select i64 compile");
+    assert_eq!(
+        sel_i64_compiled
+            .call(&[1, 111, 222], &host)
+            .expect("select true")
+            .return_value,
+        111
+    );
+    assert_eq!(
+        sel_i64_compiled
+            .call(&[0, 111, 222], &host)
+            .expect("select false")
+            .return_value,
+        222
+    );
+
+    // Select on Bool
+    let (mut sel_bool, bb0, p) =
+        IrFunc::new("sel_bool", vec![Ty::Bool, Ty::Bool, Ty::Bool], Ty::Bool);
+    let chosen_b = sel_bool
+        .append_inst(
+            bb0,
+            Some(Ty::Bool),
+            Op::Select {
+                cond: p[0],
+                then_val: p[1],
+                else_val: p[2],
+            },
+        )
+        .expect("Select Bool");
+    sel_bool.set_terminator(bb0, Terminator::Return(chosen_b));
+    let sel_bool_compiled =
+        CompiledFunc::compile(&verify(&sel_bool, &manifest).expect("select bool verify"))
+            .expect("select bool compile");
+    assert_eq!(
+        sel_bool_compiled
+            .call(&[1, 1, 0], &host)
+            .expect("select bool true")
+            .return_value,
+        1
+    );
+    assert_eq!(
+        sel_bool_compiled
+            .call(&[0, 1, 0], &host)
+            .expect("select bool false")
+            .return_value,
+        0
+    );
+
+    // Select rejects non-scalar OwnedBuf operand
+    let (mut bad_sel, bb0, p) = IrFunc::new("bad_sel", vec![Ty::Bool, Ty::I64], Ty::I64);
+    let b1 = bad_sel
+        .append_inst(bb0, Some(Ty::OwnedBuf), Op::AllocBuf(p[1]))
+        .expect("AllocBuf");
+    let b2 = bad_sel
+        .append_inst(bb0, Some(Ty::OwnedBuf), Op::AllocBuf(p[1]))
+        .expect("AllocBuf");
+    let _bad = bad_sel.append_inst(
+        bb0,
+        Some(Ty::OwnedBuf),
+        Op::Select {
+            cond: p[0],
+            then_val: b1,
+            else_val: b2,
+        },
+    );
+    bad_sel.set_terminator(bb0, Terminator::Return(p[1]));
+    let err = verify(&bad_sel, &manifest).expect_err("Select on OwnedBuf must be rejected");
+    assert!(matches!(err, VerifyError::TypeMismatch { .. }));
 }
 
 // ============================================================================

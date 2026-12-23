@@ -147,12 +147,13 @@ Without human-authored source files, human oversight relies on three determinist
 ## 6. Minimal Proof of Concept (PoC) Status
 
 Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
-- [x] **Arena-based IR Graph (`Vec`-indexed `BlockId` / `ValueId`)** — `IrFunc → BasicBlock → Inst` mutated directly via a structured JSON Agent API (`src/ir.rs`, `src/api.rs`) with host-enforced privilege separation (`CapabilityManifest` owned strictly by the host/human layer).
+- [x] **Arena-based IR Graph (`Vec`-indexed `BlockId` / `ValueId`)** — `IrFunc → BasicBlock → Inst` mutated directly via a structured JSON Agent API (`src/ir.rs`, `src/api.rs`) with host-enforced privilege separation (`CapabilityManifest` owned strictly by the host/human layer), including integer division/remainder (`Div`, `Rem`), bitwise masking (`BitAnd`), and branchless scalar selection (`Select`).
 - [x] **CFG Ownership & Borrow Verifier (`src/verify.rs`)** — SSA dominance, CFG reachability, single-owner `OwnedBuf` move tracking, symmetric cross-branch transfers, block-local NLL `&Buf` / `&mut Buf` loan interval checking, capability signature checking, and deterministic LIFO `Op::Drop` elaboration with structured `(BlockId, inst)` diagnostics.
 - [x] **In-Memory Native Codegen (`cranelift-jit` + `cranelift-frontend`, `src/jit.rs`)** — RPO CFG lowering to native machine code (`aarch64` / `x86_64`) behind a crate-sealed `VerifiedFunc` token, `#[repr(C)]` runtime context with `catch_unwind` FFI guards, and `JITModule::free_memory()` teardown on `Drop`.
 - [x] **Symbol-Table Capability Host + Fuel Metering (`src/jit.rs`)** — explicit host capability dispatch with runtime read/write handle enforcement (`CapCallContext` enforces read-only `&Buf` vs. mutable `&mut Buf`) plus per-block fuel metering and live-buffer caps.
 - [x] **Deterministic Projection & Behavioral Diff (`src/projection.rs`, `src/diff.rs`, `tests/poc_e2e.rs`)** — anti-spoofing IR-to-pseudocode and Graphviz DOT renderers paired with boundary + randomized behavioral diffing and `proptest` soundness suites.
-- [x] **Native Model Context Protocol (`--mcp`) Server (`src/mcp.rs`, `tests/mcp_e2e.rs`)** — zero-dependency MCP JSON-RPC 2.0 `stdio` server (`2025-06-18` / `2024-11-05`) exposing IR graph construction, ownership/borrow verification, Cranelift JIT execution, deterministic projection, and behavioral diffing directly to LLM tool-calling clients while keeping `CapabilityManifest` strictly host-controlled.
+- [x] **Native Model Context Protocol (`--mcp`) Server (`src/mcp.rs`, `tests/mcp_e2e.rs`)** — zero-dependency MCP JSON-RPC 2.0 `stdio` server (`2025-06-18` / `2024-11-05`) exposing IR graph construction, `export_ir`, ownership/borrow verification, Cranelift JIT execution, deterministic projection, and behavioral diffing directly to LLM tool-calling clients while keeping `CapabilityManifest` strictly host-controlled (with optional `--arcade` capability host).
+- [x] **Playable Pure-IR Arcade Showcase (`src/arcade.rs`, `examples/mario.ir.json`, `tests/mario_e2e.rs`)** — a 320×240 60 FPS Mario-style platformer stored solely as a verified `IrFunc` JSON graph (`examples/mario.ir.json`, zero game logic in `.rs` source files), JIT-compiled on startup and executed natively in an interactive `minifb` window (`--run-window`).
 
 ---
 
@@ -160,17 +161,43 @@ Implemented `v0` PoC in Rust (`edition = "2024"`) using Cranelift `0.139`:
 
 ```text
 src/
-├── ir.rs          # Typed SSA/CFG IR nodes, capability manifest, and value/block arenas
+├── ir.rs          # Typed SSA/CFG IR nodes (incl. Div, Rem, BitAnd, Select), manifest & arenas
 ├── verify.rs      # Ownership, NLL borrow intervals, dominance, and auto-drop elaboration
 ├── jit.rs         # Cranelift 0.139 native JIT backend, fuel metering, and capability sandbox
 ├── projection.rs  # Deterministic read-only pseudocode & Graphviz DOT projection
 ├── diff.rs        # Boundary + PRNG behavioral diffing across compiled revisions
-├── api.rs         # Stateful JSON Agent API (draft mutation, verification gate, execution)
+├── api.rs         # Stateful JSON Agent API (draft mutation, verification gate, export_ir, exec)
+├── arcade.rs      # 320×240 framebuffer, 256-slot RAM, and vault capability host for arcade IR
 ├── mcp.rs         # Native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
-└── main.rs        # 5-stage showcase CLI + --mcp and --json-rpc stdio servers
+└── main.rs        # Showcase CLI, --mcp / --json-rpc (--arcade), --project-file & --run-window
+examples/
+└── mario.ir.json  # Pure serialized IrFunc graph for a playable Mario-style platformer
 tests/
 ├── poc_e2e.rs     # Property-based fuzzing (proptest), differential oracle, and E2E tests
-└── mcp_e2e.rs     # MCP protocol negotiation, schema invariants, security, and stdio E2E tests
+├── mcp_e2e.rs     # MCP protocol negotiation, schema invariants, security, and stdio E2E tests
+└── mario_e2e.rs   # Headless gameplay, verification, and live --mcp --arcade subprocess E2E tests
+```
+
+### Play & Inspect the Pure-IR Mario Platformer (`examples/mario.ir.json`)
+
+`examples/mario.ir.json` is a verified `IrFunc` graph (`mario_frame(tick, input) -> score`) with **zero game code in `.rs` files**. It uses `ram.load`/`ram.store`, `gfx.clear`/`gfx.rect`, and an `OwnedBuf` (`AllocBuf` → `BorrowMut` → `vault.accumulate` → `BorrowShared` → `vault.inspect` → `[auto-drop]`) every frame.
+
+Launch the playable 60 FPS window (requires the default `window` feature):
+
+```bash
+cargo run --release -- --run-window examples/mario.ir.json
+```
+
+Controls:
+- `←` / `→` or `A` / `D` — move left / right
+- `Space` / `↑` / `W` — jump (rising-edge + variable jump height)
+- `R` — restart level
+- `Esc` — quit
+
+Render the deterministic read-only pseudocode projection of any `.ir.json` artifact (verified against the arcade manifest):
+
+```bash
+cargo run --release -- --project-file examples/mario.ir.json
 ```
 
 ### Run the 5-Stage End-to-End Walkthrough
@@ -220,12 +247,13 @@ For workspace-scoped configuration (`.mcp.json` in GitHub Copilot CLI, Claude Co
 }
 ```
 
-Exposed MCP tools (`set_manifest` is intentionally withheld so the LLM cannot escalate its own host capabilities):
+Exposed MCP tools (`set_manifest` is intentionally withheld so the LLM cannot escalate its own host capabilities; pass `--arcade` alongside `--mcp` or `--json-rpc` to bind the `320×240` arcade capability host):
 - `get_manifest` — inspect host-granted capability names and parameter/return signatures (`CapSig`).
 - `begin_function`, `add_block`, `append_inst`, `set_terminator`, `load_ir` — construct or replace the draft SSA/CFG IR graph directly without source text.
 - `commit` — run the MIR/Polonius-style ownership & borrow verifier, elaborate deterministic `Drop`s, and JIT-compile to native machine code via Cranelift (returns structured `(BlockId, inst)` errors on violation for in-band LLM self-repair).
 - `execute` — invoke a compiled revision in RAM with fuel metering and capability-sandboxed memory access.
 - `project` — render deterministic anti-spoofing `pseudocode` or Graphviz `dot` from any compiled revision.
+- `export_ir` — export the active committed revision or current draft as a serialized `IrFunc` JSON graph.
 - `behavioral_diff` — compare two compiled revisions across boundary inputs + deterministic PRNG fuzzing.
 
 ### Interactive JSON Agent API (`stdin` / `stdout`)

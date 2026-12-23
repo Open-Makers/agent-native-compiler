@@ -21,10 +21,10 @@ Workflow for building, verifying, compiling, and running native functions via ag
 2. Build an SSA IR function incrementally with `begin_function`, `add_block`, `append_inst`, and `set_terminator`, or load a complete IR graph in one step with `load_ir`.
 3. Exact JSON shapes for IR types, ops, and terminators:
    - `Ty`: \"I64\" | \"Bool\" | \"OwnedBuf\" | \"RefBuf\" | \"RefMutBuf\"
-   - `Op`: {\"ConstI64\": 1}, {\"ConstBool\": true}, {\"Add\": [0, 1]}, {\"Sub\": [0, 1]}, {\"Mul\": [0, 1]}, {\"Eq\": [0, 1]}, {\"Lt\": [0, 1]}, {\"Gt\": [0, 1]}, {\"AllocBuf\": 0}, {\"Move\": 0}, {\"BorrowShared\": 0}, {\"BorrowMut\": 0}, {\"BufRead\": 0}, {\"BufWrite\": {\"buf\": 0, \"val\": 1}}, {\"CallCap\": {\"cap\": \"log.i64\", \"args\": [0]}}. Do NOT emit `Drop` manually; the verifier synthesizes drops automatically and rejects manual `Drop` instructions.
+   - `Op`: {\"ConstI64\": 1}, {\"ConstBool\": true}, {\"Add\": [0, 1]}, {\"Sub\": [0, 1]}, {\"Mul\": [0, 1]}, {\"Div\": [0, 1]}, {\"Rem\": [0, 1]}, {\"BitAnd\": [0, 1]}, {\"Select\": {\"cond\": 0, \"then_val\": 1, \"else_val\": 2}}, {\"Eq\": [0, 1]}, {\"Lt\": [0, 1]}, {\"Gt\": [0, 1]}, {\"AllocBuf\": 0}, {\"Move\": 0}, {\"BorrowShared\": 0}, {\"BorrowMut\": 0}, {\"BufRead\": 0}, {\"BufWrite\": {\"buf\": 0, \"val\": 1}}, {\"CallCap\": {\"cap\": \"log.i64\", \"args\": [0]}}. Do NOT emit `Drop` manually; the verifier synthesizes drops automatically and rejects manual `Drop` instructions.
    - `Terminator`: {\"Return\": 0}, {\"Jump\": {\"target\": 1, \"args\": []}}, {\"Branch\": {\"cond\": 0, \"then_target\": 1, \"then_args\": [], \"else_target\": 2, \"else_args\": []}}.
 4. Call `commit` to run the MIR/Polonius-style ownership and borrow verifier and compile to native machine code with Cranelift JIT. Verification failures return a structured `VerifyError` without replacing the currently active revision.
-5. Use `execute` to run the active revision with i64 arguments, `project` to render human-readable pseudocode and Graphviz DOT for the active or draft function, and `behavioral_diff` to compare the previous and active committed revisions.";
+5. Use `execute` to run the active revision with i64 arguments, `project` to render human-readable pseudocode and Graphviz DOT for the active or draft function, `export_ir` to retrieve the pre-drop-elaboration IR JSON for the active or draft function, and `behavioral_diff` to compare the previous and active committed revisions.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BoundedLine {
@@ -101,6 +101,13 @@ struct ExecuteArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectArgs {
+    #[serde(default)]
+    target: Option<ProjectionTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportIrArgs {
     #[serde(default)]
     target: Option<ProjectionTarget>,
 }
@@ -275,6 +282,8 @@ fn tools_list_value() -> Value {
 IR instruction operation object (single-key externally tagged enum). Variants: \
 {\"ConstI64\": <i64>}, {\"ConstBool\": <bool>}, \
 {\"Add\": [<val_id>, <val_id>]}, {\"Sub\": [<val_id>, <val_id>]}, {\"Mul\": [<val_id>, <val_id>]}, \
+{\"Div\": [<val_id>, <val_id>]}, {\"Rem\": [<val_id>, <val_id>]}, {\"BitAnd\": [<val_id>, <val_id>]}, \
+{\"Select\": {\"cond\": <val_id>, \"then_val\": <val_id>, \"else_val\": <val_id>}}, \
 {\"Eq\": [<val_id>, <val_id>]}, {\"Lt\": [<val_id>, <val_id>]}, {\"Gt\": [<val_id>, <val_id>]}, \
 {\"AllocBuf\": <val_id>}, {\"Move\": <val_id>}, \
 {\"BorrowShared\": <val_id>}, {\"BorrowMut\": <val_id>}, \
@@ -318,6 +327,19 @@ Complete IrFunc JSON object with fields: \
             "Add": val_pair_schema,
             "Sub": val_pair_schema,
             "Mul": val_pair_schema,
+            "Div": val_pair_schema,
+            "Rem": val_pair_schema,
+            "BitAnd": val_pair_schema,
+            "Select": {
+                "type": "object",
+                "properties": {
+                    "cond": val_id_schema,
+                    "then_val": val_id_schema,
+                    "else_val": val_id_schema
+                },
+                "required": ["cond", "then_val", "else_val"],
+                "additionalProperties": false
+            },
             "Eq": val_pair_schema,
             "Lt": val_pair_schema,
             "Gt": val_pair_schema,
@@ -616,6 +638,28 @@ Complete IrFunc JSON object with fields: \
                 }
             },
             {
+                "name": "export_ir",
+                "description": "Export the raw (pre-drop-elaboration) IrFunc JSON graph for either the active committed revision or the current draft so it can be persisted or reloaded via load_ir.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": ["active", "draft"],
+                            "description": "Which function to export: \"active\" (default) or \"draft\"."
+                        }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
                 "name": "behavioral_diff",
                 "description": "Run differential testing between the previous and active committed revisions over boundary inputs and deterministic random cases.",
                 "inputSchema": {
@@ -690,6 +734,10 @@ fn parse_tool_request(name: &str, arguments: Value) -> Result<Result<AgentReques
         },
         "project" => match serde_json::from_value::<ProjectArgs>(arguments) {
             Ok(a) => Ok(Ok(AgentRequest::Project { target: a.target })),
+            Err(err) => Ok(Err(err.to_string())),
+        },
+        "export_ir" => match serde_json::from_value::<ExportIrArgs>(arguments) {
+            Ok(a) => Ok(Ok(AgentRequest::ExportIr { target: a.target })),
             Err(err) => Ok(Err(err.to_string())),
         },
         "behavioral_diff" => match serde_json::from_value::<BehavioralDiffArgs>(arguments) {

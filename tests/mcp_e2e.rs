@@ -290,6 +290,7 @@ fn mcp_tools_list_schemas_and_privilege_boundary() {
         "commit",
         "execute",
         "project",
+        "export_ir",
         "behavioral_diff",
     ]
     .into_iter()
@@ -299,7 +300,7 @@ fn mcp_tools_list_schemas_and_privilege_boundary() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool must have a string name"))
         .collect();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert_eq!(actual_names, expected_names);
     assert!(!actual_names.contains("set_manifest"));
 
@@ -1144,9 +1145,15 @@ fn mcp_cli_binary_subprocess_stdio_roundtrip() {
     assert_eq!(exec_data["outcome"]["live_buffers_remaining"], 0);
 
     // Conflicting CLI mode flags must exit with status code 2.
-    for conflicting_args in [["--mcp", "--json-rpc"], ["--mcp", "--dot"]] {
+    for conflicting_args in [
+        vec!["--mcp", "--json-rpc"],
+        vec!["--mcp", "--dot"],
+        vec!["--arcade"],
+        vec!["--project-file", "dummy.json", "--mcp"],
+        vec!["--run-window", "dummy.json", "--dot"],
+    ] {
         let conflict_out = Command::new(bin)
-            .args(conflicting_args)
+            .args(&conflicting_args)
             .output()
             .expect("failed to execute binary with conflicting flags");
         assert_eq!(
@@ -1155,4 +1162,170 @@ fn mcp_cli_binary_subprocess_stdio_roundtrip() {
             "expected exit code 2 for {conflicting_args:?}"
         );
     }
+}
+
+#[test]
+fn mcp_scalar_ops_and_export_ir_roundtrip() {
+    let mut session = AgentSession::new(vault_manifest());
+    let host = vault_host();
+
+    // Build a function using Div, Rem, BitAnd, Select, and OwnedBuf (to prove export_ir strips synthesized drops).
+    let begin = call_tool(
+        &mut session,
+        &host,
+        json!(1),
+        "begin_function",
+        Some(json!({
+            "name": "scalar_roundtrip",
+            "params": ["I64", "I64"],
+            "ret_ty": "I64"
+        })),
+    );
+    assert_eq!(begin["result"]["isError"], false);
+
+    // v2 = Div(v0, v1)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(2),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "I64", "op": { "Div": [0, 1] } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v3 = Rem(v0, v1)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(3),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "I64", "op": { "Rem": [0, 1] } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v4 = BitAnd(v2, v3)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(4),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "I64", "op": { "BitAnd": [2, 3] } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v5 = ConstI64(0)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(5),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "I64", "op": { "ConstI64": 0 } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v6 = Gt(v1, v5)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(6),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "Bool", "op": { "Gt": [1, 5] } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v7 = Select { cond: v6, then_val: v2, else_val: v4 }
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(7),
+        "append_inst",
+        Some(json!({
+            "block": 0,
+            "result_ty": "I64",
+            "op": { "Select": { "cond": 6, "then_val": 2, "else_val": 4 } }
+        })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v8 = AllocBuf(v7) (verifier will synthesize Drop(v8) on commit; export_ir must omit it)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(8),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "OwnedBuf", "op": { "AllocBuf": 7 } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v9 = BorrowShared(v8)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(9),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "RefBuf", "op": { "BorrowShared": 8 } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+    // v10 = BufRead(v9)
+    let r = call_tool(
+        &mut session,
+        &host,
+        json!(10),
+        "append_inst",
+        Some(json!({ "block": 0, "result_ty": "I64", "op": { "BufRead": 9 } })),
+    );
+    assert_eq!(r["result"]["isError"], false);
+
+    let term = call_tool(
+        &mut session,
+        &host,
+        json!(11),
+        "set_terminator",
+        Some(json!({ "block": 0, "terminator": { "Return": 10 } })),
+    );
+    assert_eq!(term["result"]["isError"], false);
+
+    let commit1 = call_tool(&mut session, &host, json!(12), "commit", Some(json!({})));
+    assert_eq!(commit1["result"]["isError"], false);
+    assert_eq!(parse_tool_text(&commit1)["revision"], 1);
+
+    // Export active IR -> reload via load_ir -> commit again (must not fail with ManualDropForbidden).
+    let exported = call_tool(
+        &mut session,
+        &host,
+        json!(13),
+        "export_ir",
+        Some(json!({ "target": "active" })),
+    );
+    assert_eq!(exported["result"]["isError"], false);
+    let exported_data = parse_tool_text(&exported);
+    assert_eq!(exported_data["status"], "ir_exported");
+    let func_json = exported_data["func"].clone();
+
+    let reloaded = call_tool(
+        &mut session,
+        &host,
+        json!(14),
+        "load_ir",
+        Some(json!({ "func": func_json })),
+    );
+    assert_eq!(reloaded["result"]["isError"], false);
+    assert_eq!(parse_tool_text(&reloaded)["status"], "ir_loaded");
+
+    let commit2 = call_tool(&mut session, &host, json!(15), "commit", Some(json!({})));
+    assert_eq!(commit2["result"]["isError"], false);
+    assert_eq!(parse_tool_text(&commit2)["revision"], 2);
+
+    let exec_pos = call_tool(
+        &mut session,
+        &host,
+        json!(16),
+        "execute",
+        Some(json!({ "args": [21, 5] })),
+    );
+    assert_eq!(exec_pos["result"]["isError"], false);
+    assert_eq!(parse_tool_text(&exec_pos)["outcome"]["return_value"], 4);
+
+    let exec_zero = call_tool(
+        &mut session,
+        &host,
+        json!(17),
+        "execute",
+        Some(json!({ "args": [21, 0] })),
+    );
+    assert_eq!(exec_zero["result"]["isError"], false);
+    assert_eq!(parse_tool_text(&exec_zero)["outcome"]["return_value"], 0);
 }

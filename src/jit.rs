@@ -71,9 +71,13 @@ impl<'a> CapCallContext<'a> {
     }
 }
 
+pub type StateSnapshotHook = Arc<dyn Fn() -> Box<dyn Fn() + Send + Sync> + Send + Sync>;
+
 #[derive(Default, Clone)]
 pub struct HostBindings {
     pub handlers: BTreeMap<String, HostCapFn>,
+    on_call_start: Option<Arc<dyn Fn() + Send + Sync>>,
+    snapshot_hook: Option<StateSnapshotHook>,
 }
 
 impl HostBindings {
@@ -86,6 +90,30 @@ impl HostBindings {
         F: Fn(&mut CapCallContext<'_>, &[CapArg]) -> Result<i64, String> + Send + Sync + 'static,
     {
         self.handlers.insert(name.into(), Arc::new(f));
+    }
+
+    pub fn set_on_call_start<F>(&mut self, f: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_call_start = Some(Arc::new(f));
+    }
+
+    pub fn notify_call_start(&self) {
+        if let Some(hook) = &self.on_call_start {
+            hook();
+        }
+    }
+
+    pub fn set_snapshot_hook<F>(&mut self, f: F)
+    where
+        F: Fn() -> Box<dyn Fn() + Send + Sync> + Send + Sync + 'static,
+    {
+        self.snapshot_hook = Some(Arc::new(f));
+    }
+
+    pub fn snapshot(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        self.snapshot_hook.as_ref().map(|hook| hook())
     }
 }
 
@@ -648,6 +676,53 @@ impl CompiledFunc {
                             let vb = get_val(&val_map, *b)?;
                             Some(bx.ins().imul(va, vb))
                         }
+                        Op::Div(a, b) => {
+                            let va = get_val(&val_map, *a)?;
+                            let vb = get_val(&val_map, *b)?;
+                            let zero = bx.ins().iconst(types::I64, 0);
+                            let one = bx.ins().iconst(types::I64, 1);
+                            let min_val = bx.ins().iconst(types::I64, i64::MIN);
+                            let neg_one = bx.ins().iconst(types::I64, -1);
+                            let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
+                            let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
+                            let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
+                            let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
+                            let use_one = bx.ins().bor(b_is_zero, is_overflow);
+                            let safe_div = bx.ins().select(use_one, one, vb);
+                            let quot = bx.ins().sdiv(va, safe_div);
+                            Some(bx.ins().select(b_is_zero, zero, quot))
+                        }
+                        Op::Rem(a, b) => {
+                            let va = get_val(&val_map, *a)?;
+                            let vb = get_val(&val_map, *b)?;
+                            let zero = bx.ins().iconst(types::I64, 0);
+                            let one = bx.ins().iconst(types::I64, 1);
+                            let min_val = bx.ins().iconst(types::I64, i64::MIN);
+                            let neg_one = bx.ins().iconst(types::I64, -1);
+                            let b_is_zero = bx.ins().icmp(IntCC::Equal, vb, zero);
+                            let a_is_min = bx.ins().icmp(IntCC::Equal, va, min_val);
+                            let b_is_neg1 = bx.ins().icmp(IntCC::Equal, vb, neg_one);
+                            let is_overflow = bx.ins().band(a_is_min, b_is_neg1);
+                            let use_one = bx.ins().bor(b_is_zero, is_overflow);
+                            let safe_div = bx.ins().select(use_one, one, vb);
+                            let rem = bx.ins().srem(va, safe_div);
+                            Some(bx.ins().select(b_is_zero, zero, rem))
+                        }
+                        Op::BitAnd(a, b) => {
+                            let va = get_val(&val_map, *a)?;
+                            let vb = get_val(&val_map, *b)?;
+                            Some(bx.ins().band(va, vb))
+                        }
+                        Op::Select {
+                            cond,
+                            then_val,
+                            else_val,
+                        } => {
+                            let vcond = get_val(&val_map, *cond)?;
+                            let vthen = get_val(&val_map, *then_val)?;
+                            let velse = get_val(&val_map, *else_val)?;
+                            Some(bx.ins().select(vcond, vthen, velse))
+                        }
                         Op::Eq(a, b) => {
                             let va = get_val(&val_map, *a)?;
                             let vb = get_val(&val_map, *b)?;
@@ -847,6 +922,8 @@ impl CompiledFunc {
             });
         }
 
+        host.notify_call_start();
+
         let norm_args: Vec<i64> = args
             .iter()
             .zip(entry_params.iter())
@@ -970,7 +1047,7 @@ mod tests {
             max_fuel: 100,
             ..Default::default()
         };
-        let verified = VerifiedFunc::from_verified_parts(f.clone(), manifest);
+        let verified = VerifiedFunc::from_verified_parts(f.clone(), f.clone(), manifest);
         let compiled = CompiledFunc::compile(&verified).expect("compile failed");
         let host = HostBindings::new();
 
@@ -984,7 +1061,7 @@ mod tests {
             max_fuel: 10,
             ..Default::default()
         };
-        let tight_verified = VerifiedFunc::from_verified_parts(f, tight_manifest);
+        let tight_verified = VerifiedFunc::from_verified_parts(f.clone(), f, tight_manifest);
         let tight_compiled = CompiledFunc::compile(&tight_verified).expect("compile failed");
         let err = tight_compiled.call(&[10], &host).unwrap_err();
         assert_eq!(err, RuntimeError::OutOfFuel);
@@ -1021,7 +1098,7 @@ mod tests {
             max_live_buffers: 1,
             ..Default::default()
         };
-        let verified = VerifiedFunc::from_verified_parts(f, manifest);
+        let verified = VerifiedFunc::from_verified_parts(f.clone(), f, manifest);
         let compiled = CompiledFunc::compile(&verified).expect("compile failed");
         let outcome = compiled
             .call(&[32], &HostBindings::new())
@@ -1045,6 +1122,7 @@ mod tests {
         f2.set_terminator(bb0, Terminator::Return(c0));
 
         let v2 = VerifiedFunc::from_verified_parts(
+            f2.clone(),
             f2,
             CapabilityManifest {
                 max_live_buffers: 1,
@@ -1097,7 +1175,7 @@ mod tests {
                 ret: Ty::I64,
             },
         );
-        let verified = VerifiedFunc::from_verified_parts(f, manifest);
+        let verified = VerifiedFunc::from_verified_parts(f.clone(), f, manifest);
         let compiled = CompiledFunc::compile(&verified).expect("compile failed");
 
         // 1. Missing handler
@@ -1167,7 +1245,8 @@ mod tests {
             .unwrap();
         f.set_terminator(bb1, Terminator::Return(res));
 
-        let verified = VerifiedFunc::from_verified_parts(f, CapabilityManifest::default());
+        let verified =
+            VerifiedFunc::from_verified_parts(f.clone(), f, CapabilityManifest::default());
         let compiled = CompiledFunc::compile(&verified).expect("compile failed");
         let outcome = compiled
             .call(&[5], &HostBindings::new())
@@ -1179,7 +1258,8 @@ mod tests {
     fn argument_count_mismatch() {
         let (mut f, bb0, params) = IrFunc::new("id", vec![Ty::I64], Ty::I64);
         f.set_terminator(bb0, Terminator::Return(params[0]));
-        let verified = VerifiedFunc::from_verified_parts(f, CapabilityManifest::default());
+        let verified =
+            VerifiedFunc::from_verified_parts(f.clone(), f, CapabilityManifest::default());
         let compiled = CompiledFunc::compile(&verified).expect("compile failed");
         assert_eq!(
             compiled.call(&[], &HostBindings::new()).unwrap_err(),

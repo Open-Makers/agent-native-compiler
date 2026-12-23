@@ -199,7 +199,12 @@ pub fn verify(func: &IrFunc, manifest: &CapabilityManifest) -> Result<VerifiedFu
             let expected_res: Option<Ty> = match &inst.op {
                 Op::ConstI64(_) => Some(Ty::I64),
                 Op::ConstBool(_) => Some(Ty::Bool),
-                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) => {
+                Op::Add(a, b)
+                | Op::Sub(a, b)
+                | Op::Mul(a, b)
+                | Op::Div(a, b)
+                | Op::Rem(a, b)
+                | Op::BitAnd(a, b) => {
                     let ta = check_use(func, &defs, &dom, bid, Some(inst_idx), *a)?;
                     let tb = check_use(func, &defs, &dom, bid, Some(inst_idx), *b)?;
                     if ta != Ty::I64 || tb != Ty::I64 {
@@ -213,6 +218,26 @@ pub fn verify(func: &IrFunc, manifest: &CapabilityManifest) -> Result<VerifiedFu
                         });
                     }
                     Some(Ty::I64)
+                }
+                Op::Select {
+                    cond,
+                    then_val,
+                    else_val,
+                } => {
+                    let t_cond = check_use(func, &defs, &dom, bid, Some(inst_idx), *cond)?;
+                    let t_then = check_use(func, &defs, &dom, bid, Some(inst_idx), *then_val)?;
+                    let t_else = check_use(func, &defs, &dom, bid, Some(inst_idx), *else_val)?;
+                    if t_cond != Ty::Bool || !t_then.is_scalar() || t_then != t_else {
+                        return Err(VerifyError::TypeMismatch {
+                            block: bid,
+                            inst: Some(inst_idx),
+                            detail: format!(
+                                "Select requires (Bool, T, T) for scalar T, got ({:?}, {:?}, {:?})",
+                                t_cond, t_then, t_else
+                            ),
+                        });
+                    }
+                    Some(t_then)
                 }
                 Op::Eq(a, b) => {
                     let ta = check_use(func, &defs, &dom, bid, Some(inst_idx), *a)?;
@@ -664,6 +689,7 @@ pub fn verify(func: &IrFunc, manifest: &CapabilityManifest) -> Result<VerifiedFu
     }
 
     Ok(VerifiedFunc::from_verified_parts(
+        func.clone(),
         elaborated,
         manifest.clone(),
     ))
