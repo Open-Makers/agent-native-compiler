@@ -157,4 +157,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 

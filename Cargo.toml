@@ -2,6 +2,7 @@
 name = "agent-native-compiler"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Agent-native compiler PoC: typed IR graph, MIR-style ownership/borrow verifier, and Cranelift JIT sandbox"
 
 [features]
