@@ -1,0 +1,190 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="architecture-dark-title architecture-dark-desc" id="architecture-dark-root">
+        <title id="architecture-dark-title">Agent-Native Compiler Architecture</title>
+        <desc id="architecture-dark-desc">Pipeline showing an AI agent mutating a typed SSA IrFunc graph, verified through a 6-gate verifier against a host manifest, lowered by Cranelift into either an in-memory JIT runtime or a standalone AOT native binary, with read-only human projection.</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #architecture-dark-root { --color-paper:   #2d3142;
+      --color-ink:     #f5f5f5;
+      --color-muted:   #bfc0c0;
+      --color-soft:    #949eb2;
+      --color-accent:  #f08a59;
+      --color-link:    #739fdf;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #architecture-dark-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #architecture-dark-root .diagram-container { width: 100%; overflow-x: auto; }
+      #architecture-dark-root .diagram-container { overflow-x: visible; }</style>
+          <marker id="architecture-dark-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/>
+          </marker>
+          <marker id="architecture-dark-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#f08a59"/>
+          </marker>
+          <marker id="architecture-dark-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#739fdf"/>
+          </marker>
+        </defs>
+
+        <!-- Background -->
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+        <!-- ZONES (drawn before arrows and nodes) -->
+        <!-- Zone 1: Compiler Core -->
+        <rect x="228" y="44" width="444" height="288" rx="8"
+              fill="#f5f5f5" stroke="#f5f5f5" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.12"/>
+        <rect x="240" y="48" width="108" height="12" rx="2" fill="#2d3142"/>
+        <text x="294" y="57" fill="#949eb2" font-size="7"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">COMPILER CORE</text>
+
+        <!-- Zone 2: Execution Backends -->
+        <rect x="732" y="44" width="204" height="288" rx="8"
+              fill="#f5f5f5" stroke="#f5f5f5" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.12"/>
+        <rect x="744" y="48" width="144" height="12" rx="2" fill="#2d3142"/>
+        <text x="816" y="57" fill="#949eb2" font-size="7"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">EXECUTION BACKENDS</text>
+
+        <!-- ARROWS (drawn before nodes) -->
+        <!-- 1. AI Agent -> IrFunc Graph (link-blue, horizontal) -->
+        <line x1="180" y1="104" x2="244" y2="104"
+              stroke="#739fdf" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-link)"/>
+        <rect x="190" y="84" width="44" height="12" rx="2" fill="#2d3142"/>
+        <text x="212" y="93" fill="#949eb2" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">MUTATE</text>
+
+        <!-- 2. IrFunc Graph -> Human Review (dashed passive read-only projection) -->
+        <path d="M 244,132 H 220 Q 212,132 212,140 V 188 Q 212,196 204,196 H 108 Q 100,196 100,204 V 236"
+              fill="none" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#architecture-dark-arrow)"/>
+        <rect x="132" y="176" width="52" height="12" rx="2" fill="#2d3142"/>
+        <text x="158" y="185" fill="#949eb2" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">PROJECT</text>
+
+        <!-- 3. IrFunc Graph -> 6-Gate Verifier (accent headline path) -->
+        <line x1="400" y1="116" x2="484" y2="116"
+              stroke="#f08a59" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <rect x="420" y="96" width="44" height="12" rx="2" fill="#2d3142"/>
+        <text x="442" y="105" fill="#f08a59" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">COMMIT</text>
+
+        <!-- 4. Host Manifest -> 6-Gate Verifier (dashed policy input) -->
+        <path d="M 320,236 V 204 Q 320,196 328,196 H 516 Q 524,196 524,188 V 156"
+              fill="none" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#architecture-dark-arrow)"/>
+        <rect x="392" y="176" width="60" height="12" rx="2" fill="#2d3142"/>
+        <text x="422" y="185" fill="#949eb2" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ALLOWLIST</text>
+
+        <!-- 5. 6-Gate Verifier -> Cranelift Lower (accent headline path) -->
+        <line x1="572" y1="156" x2="572" y2="236"
+              stroke="#f08a59" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <rect x="580" y="190" width="56" height="12" rx="2" fill="#2d3142"/>
+        <text x="608" y="199" fill="#f08a59" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">VERIFIED</text>
+
+        <!-- 6. Cranelift Lower -> JIT Runtime (orthogonal elbow, fanned port 1) -->
+        <path d="M 656,260 H 688 Q 696,260 696,252 V 124 Q 696,116 704,116 H 748"
+              fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#architecture-dark-arrow)"/>
+        <rect x="704" y="184" width="28" height="12" rx="2" fill="#2d3142"/>
+        <text x="718" y="193" fill="#949eb2" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">JIT</text>
+
+        <!-- 7. Cranelift Lower -> Native Binary (horizontal, fanned port 2) -->
+        <line x1="656" y1="288" x2="748" y2="288"
+              stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#architecture-dark-arrow)"/>
+        <rect x="668" y="296" width="68" height="12" rx="2" fill="#2d3142"/>
+        <text x="702" y="305" fill="#949eb2" font-size="8"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">OBJECT + CC</text>
+
+        <!-- NODES -->
+        <!-- Node 1: AI Agent (input) -->
+        <rect x="24" y="80" width="156" height="76" rx="6" fill="#2d3142"/>
+        <rect x="24" y="80" width="156" height="76" rx="6" fill="#bfc0c0" stroke="#949eb2" stroke-width="1" fill-opacity="0.10"/>
+        <rect x="32" y="88" width="40" height="12" rx="2" fill="none" stroke="#949eb2" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="52" y="97" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AGENT</text>
+        <text x="102" y="122" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">AI Agent</text>
+        <text x="102" y="138" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">MCP / JSON-RPC</text>
+
+        <!-- Node 2: Human Review (external) -->
+        <rect x="24" y="236" width="156" height="76" rx="6" fill="#2d3142"/>
+        <rect x="24" y="236" width="156" height="76" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.30"/>
+        <rect x="32" y="244" width="44" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.28"/>
+        <text x="54" y="253" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">REVIEW</text>
+        <text x="102" y="278" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Human Review</text>
+        <text x="102" y="294" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">pseudocode · diff</text>
+
+        <!-- Node 3: IrFunc Graph (store) -->
+        <rect x="244" y="80" width="156" height="76" rx="6" fill="#2d3142"/>
+        <rect x="244" y="80" width="156" height="76" rx="6" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.05"/>
+        <rect x="252" y="88" width="24" height="12" rx="2" fill="none" stroke="#bfc0c0" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="264" y="97" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">IR</text>
+        <text x="322" y="122" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">IrFunc Graph</text>
+        <text x="322" y="138" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SSA / CFG arena</text>
+
+        <!-- Node 4: Host Manifest (security) -->
+        <rect x="244" y="236" width="156" height="76" rx="6" fill="#2d3142"/>
+        <rect x="244" y="236" width="156" height="76" rx="6" fill="#f08a59" stroke="#f08a59" stroke-width="1" stroke-dasharray="4,4" fill-opacity="0.06" stroke-opacity="0.55"/>
+        <rect x="252" y="244" width="44" height="12" rx="2" fill="none" stroke="#f08a59" stroke-width="0.8" stroke-opacity="0.45"/>
+        <text x="274" y="253" fill="#f08a59" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">POLICY</text>
+        <text x="322" y="278" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Host Manifest</text>
+        <text x="322" y="294" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">caps · fuel · bufs</text>
+
+        <!-- Node 5: 6-Gate Verifier (focal) -->
+        <rect x="484" y="80" width="172" height="76" rx="6" fill="#2d3142"/>
+        <rect x="484" y="80" width="172" height="76" rx="6" fill="#f08a59" stroke="#f08a59" stroke-width="1.2" fill-opacity="0.10"/>
+        <rect x="492" y="88" width="44" height="12" rx="2" fill="none" stroke="#f08a59" stroke-width="0.8" stroke-opacity="0.50"/>
+        <text x="514" y="97" fill="#f08a59" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">VERIFY</text>
+        <text x="570" y="122" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">6-Gate Verifier</text>
+        <text x="570" y="138" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">types · NLL · drop</text>
+
+        <!-- Node 6: Cranelift Lower (backend) -->
+        <rect x="484" y="236" width="172" height="76" rx="6" fill="#2d3142"/>
+        <rect x="484" y="236" width="172" height="76" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="492" y="244" width="52" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="518" y="253" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CODEGEN</text>
+        <text x="570" y="278" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Cranelift Lower</text>
+        <text x="570" y="294" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">CLIF · fuel · traps</text>
+
+        <!-- Node 7: JIT Runtime (backend) -->
+        <rect x="748" y="80" width="172" height="76" rx="6" fill="#2d3142"/>
+        <rect x="748" y="80" width="172" height="76" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="756" y="88" width="28" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="770" y="97" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">JIT</text>
+        <text x="834" y="122" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">JIT Runtime</text>
+        <text x="834" y="138" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">in-mem · RuntimeCtx</text>
+
+        <!-- Node 8: Native Binary (backend) -->
+        <rect x="748" y="236" width="172" height="76" rx="6" fill="#2d3142"/>
+        <rect x="748" y="236" width="172" height="76" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="756" y="244" width="28" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="770" y="253" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AOT</text>
+        <text x="834" y="278" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Native Binary</text>
+        <text x="834" y="294" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">program.o + C → cc</text>
+
+        <!-- LEGEND STRIP -->
+        <line x1="24" y1="364" x2="936" y2="364" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.12"/>
+        <text x="24" y="388" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <!-- Item 1: Focal -->
+        <rect x="108" y="380" width="12" height="12" rx="2" fill="#f08a59" stroke="#f08a59" stroke-width="1" fill-opacity="0.10"/>
+        <text x="128" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">Focal Gate</text>
+
+        <!-- Item 2: Backend / Target -->
+        <rect x="228" y="380" width="12" height="12" rx="2" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="248" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">Codegen / Target</text>
+
+        <!-- Item 3: IR Store -->
+        <rect x="380" y="380" width="12" height="12" rx="2" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.05"/>
+        <text x="400" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">IR Store</text>
+
+        <!-- Item 4: Policy -->
+        <rect x="488" y="380" width="12" height="12" rx="2" fill="#f08a59" stroke="#f08a59" stroke-width="1" stroke-dasharray="3,2" fill-opacity="0.06" stroke-opacity="0.55"/>
+        <text x="508" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">Policy Boundary</text>
+
+        <!-- Item 5: Primary Path -->
+        <line x1="636" y1="386" x2="660" y2="386" stroke="#f08a59" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <text x="668" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">Verified Path</text>
+
+        <!-- Item 6: Passive / Policy Flow -->
+        <line x1="784" y1="386" x2="808" y2="386" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#architecture-dark-arrow)"/>
+        <text x="816" y="389" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace">Passive / Read-Only</text>
+      </svg>
